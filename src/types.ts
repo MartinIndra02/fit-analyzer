@@ -143,6 +143,26 @@ export interface CadenceBucketStat {
   biasPct: number | null;
 }
 
+export interface PowerZoneBucket {
+  zone: string;
+  name: string;
+  minPct: number;
+  maxPct: number;
+  seconds: number;
+  pct: number;
+}
+
+export interface TrackTrainingImpact {
+  activityId: string;
+  ftp: number;
+  validSec: number;
+  np: number | null;
+  intensityFactor: number | null;
+  tss: number | null;
+  focus: string;
+  zones: PowerZoneBucket[];
+}
+
 export interface MmpRow {
   durationSec: number;
   label: string;

@@ -9,6 +9,7 @@ import {
   computeMmpTable,
   computeNormalizedPower,
   computeTrackStats,
+  computeTrainingImpact,
   findOptimalOffset,
   smoothSeries,
 } from './engine';
@@ -108,5 +109,13 @@ describe('Analysis engine', () => {
     expect(reparsed.length).toBe(1);
     expect(reparsed[0].rawRecordCount).toBe(255);
     expect(reparsed[0].hasPower).toBe(true);
+
+    // Training impact & Coggan Z1-Z7 distribution
+    const imp = computeTrainingImpact(series, tracks[0].id, 250, 0, series.x.length - 1);
+    expect(imp.zones.length).toBe(7);
+    expect(imp.tss).toBeGreaterThan(0);
+    expect(imp.intensityFactor).toBeGreaterThan(0.5);
+    const pctSum = imp.zones.reduce((s, z) => s + z.pct, 0);
+    expect(pctSum).toBeCloseTo(100, 3);
   });
 });

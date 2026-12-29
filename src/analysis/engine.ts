@@ -6,7 +6,9 @@ import type {
   MetricKey,
   MmpRow,
   PowerBucketStat,
+  PowerZoneBucket,
   TrackSummaryStats,
+  TrackTrainingImpact,
 } from '../types';
 
 const ALL_METRICS: MetricKey[] = [
@@ -50,6 +52,16 @@ export const CADENCE_BUCKETS: { label: string; minRpm: number; maxRpm: number }[
   { label: '85–95 rpm', minRpm: 85, maxRpm: 95 },
   { label: '95–110 rpm', minRpm: 95, maxRpm: 110 },
   { label: '110+ rpm', minRpm: 110, maxRpm: Infinity },
+];
+
+export const COGGAN_ZONES: { zone: string; name: string; minPct: number; maxPct: number }[] = [
+  { zone: 'Z1', name: 'Recovery', minPct: 0, maxPct: 55 },
+  { zone: 'Z2', name: 'Endurance', minPct: 55, maxPct: 75 },
+  { zone: 'Z3', name: 'Tempo', minPct: 75, maxPct: 90 },
+  { zone: 'Z4', name: 'Threshold', minPct: 90, maxPct: 105 },
+  { zone: 'Z5', name: 'VO2max', minPct: 105, maxPct: 120 },
+  { zone: 'Z6', name: 'Anaerobic', minPct: 120, maxPct: 150 },
+  { zone: 'Z7', name: 'Neuromuscular', minPct: 150, maxPct: Infinity },
 ];
 
 export interface AlignmentResult {
@@ -697,6 +709,80 @@ export function computeCadenceBuckets(
       biasPct,
     };
   });
+}
+
+/**
+ * Computes Coggan 7-Zone distribution, Intensity Factor (IF), TSS, and training focus.
+ */
+export function computeTrainingImpact(
+  aligned: AlignedSeries,
+  activityId: string,
+  ftp: number,
+  startIdx: number,
+  endIdx: number
+): TrackTrainingImpact {
+  const safeFtp = Math.max(50, ftp);
+  const pArr = aligned.tracks[activityId]?.power ?? [];
+  const s = Math.max(0, startIdx);
+  const e = Math.min(pArr.length - 1, endIdx);
+
+  const counts = new Array<number>(COGGAN_ZONES.length).fill(0);
+  let validSec = 0;
+
+  for (let i = s; i <= e; i++) {
+    const p = pArr[i];
+    if (p === null) continue;
+    validSec++;
+    const pct = (p / safeFtp) * 100;
+    for (let z = 0; z < COGGAN_ZONES.length; z++) {
+      if (pct >= COGGAN_ZONES[z].minPct && pct < COGGAN_ZONES[z].maxPct) {
+        counts[z]++;
+        break;
+      }
+    }
+  }
+
+  const zones: PowerZoneBucket[] = COGGAN_ZONES.map((z, idx) => ({
+    ...z,
+    seconds: counts[idx],
+    pct: validSec > 0 ? (counts[idx] / validSec) * 100 : 0,
+  }));
+
+  const np = computeNormalizedPower(pArr, s, e);
+  const intensityFactor = np !== null ? np / safeFtp : null;
+  const tss =
+    np !== null && intensityFactor !== null && validSec > 0
+      ? (validSec * np * intensityFactor) / (safeFtp * 36)
+      : null;
+
+  // Estimate primary training impact from zone distribution + IF
+  const z5PlusPct = zones[4].pct + zones[5].pct + zones[6].pct;
+  const z4Pct = zones[3].pct;
+  const z3Pct = zones[2].pct;
+  const z2Pct = zones[1].pct;
+  let focus = 'Insufficient data';
+  if (validSec >= 10) {
+    if (zones[5].pct + zones[6].pct >= 12) focus = 'Anaerobic / Sprint';
+    else if (z5PlusPct >= 15) focus = 'VO2max / High Intensity';
+    else if (z4Pct >= 25 || (intensityFactor !== null && intensityFactor >= 0.9))
+      focus = 'Threshold / FTP';
+    else if (z3Pct >= 30 || (intensityFactor !== null && intensityFactor >= 0.78))
+      focus = 'Tempo / Sweet Spot';
+    else if (z2Pct >= 35 || (intensityFactor !== null && intensityFactor >= 0.58))
+      focus = 'Endurance / Base';
+    else focus = 'Active Recovery';
+  }
+
+  return {
+    activityId,
+    ftp: safeFtp,
+    validSec,
+    np,
+    intensityFactor,
+    tss,
+    focus,
+    zones,
+  };
 }
 
 /**

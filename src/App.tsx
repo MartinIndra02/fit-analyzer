@@ -9,6 +9,7 @@ import {
   computeMmpTable,
   computePowerBuckets,
   computeTrackStats,
+  computeTrainingImpact,
   exportAlignedCsv,
   findOptimalOffset,
   formatDuration,
@@ -18,6 +19,7 @@ import { exportTrackToFit } from './analysis/fitExporter';
 import { SyncedChart, type ChartSeriesSpec } from './components/SyncedChart';
 import { MmpSection } from './components/MmpSection';
 import { ScatterSection } from './components/ScatterSection';
+import { ZonesSection } from './components/ZonesSection';
 import { LiveTestPanel } from './components/LiveTestPanel';
 
 const SMOOTH_OPTIONS = [1, 3, 5, 10, 30];
@@ -40,6 +42,14 @@ export function App() {
   const [smoothSec, setSmoothSec] = useState<number>(3);
   const [deltaMode, setDeltaMode] = useState<'abs' | 'pct'>('abs');
   const [minPctPower, setMinPctPower] = useState<number>(50);
+  const [ftp, setFtp] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('fit-analyzer-ftp'));
+      return Number.isFinite(saved) && saved >= 50 && saved <= 600 ? saved : 250;
+    } catch {
+      return 250;
+    }
+  });
   const [steadyStateOnly, setSteadyStateOnly] = useState<boolean>(false);
   const [copiedMd, setCopiedMd] = useState<boolean>(false);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
@@ -321,6 +331,23 @@ export function App() {
     if (ids.length === 0) return [];
     return computeMmpTable(aligned, ids, startIdx, endIdx);
   }, [aligned, visibleActivities, startIdx, endIdx, totalLen]);
+
+  // Power Zones & Training Impact (Z1-Z7, IF, TSS)
+  const trainingImpacts = useMemo(() => {
+    if (totalLen === 0) return [];
+    return visibleActivities
+      .filter((a) => a.hasPower)
+      .map((a) => computeTrainingImpact(aligned, a.id, ftp, startIdx, endIdx));
+  }, [aligned, visibleActivities, ftp, startIdx, endIdx, totalLen]);
+
+  const handleFtpChange = (nextFtp: number) => {
+    setFtp(nextFtp);
+    try {
+      localStorage.setItem('fit-analyzer-ftp', String(nextFtp));
+    } catch {
+      // ignore
+    }
+  };
 
   const refActivity = activities.find((a) => a.id === activeRefId);
 
@@ -1238,6 +1265,15 @@ export function App() {
               )}
             </section>
           )}
+
+          {/* Power Zones & Training Impact (Z1-Z7, IF, TSS) */}
+          <ZonesSection
+            impacts={trainingImpacts}
+            activities={activities}
+            refId={activeRefId}
+            ftp={ftp}
+            onFtpChange={handleFtpChange}
+          />
 
           {/* Scatter / Bland-Altman + MMP Curve */}
           <section className="two-col">
