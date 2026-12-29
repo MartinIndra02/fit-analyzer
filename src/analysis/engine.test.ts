@@ -1,0 +1,63 @@
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { parseFitBuffer } from '../parsers/parseActivity';
+import { generateDemoActivities } from '../parsers/demoData';
+import {
+  alignActivities,
+  computeMmpTable,
+  computeNormalizedPower,
+  computeTrackStats,
+  findOptimalOffset,
+  smoothSeries,
+} from './engine';
+
+describe('Analysis engine', () => {
+  it('auto-aligns shifted demo activities to exact 0-lag (-3s offset)', () => {
+    const [crank, trainer] = generateDemoActivities();
+    const res = findOptimalOffset(crank, trainer, 'timestamp', 30);
+    expect(res.offsetSec).toBe(-3);
+    expect(res.correlation).toBeGreaterThan(0.99);
+  });
+
+  it('computes accurate bias, slope, drift, NP, and MMP on aligned demo data', () => {
+    const [crank, trainer] = generateDemoActivities();
+    trainer.offsetSec = -3;
+    const { series } = alignActivities([crank, trainer], 'timestamp');
+    const stats = computeTrackStats(series, crank.id, trainer.id, 0, series.x.length - 1);
+
+    expect(stats.overlapSamples).toBeGreaterThan(2000);
+    expect(stats.dropouts).toBe(7); // 4s + 3s simulated dropouts
+    expect(stats.rSquared).toBeGreaterThan(0.995);
+    expect(stats.slope).toBeGreaterThan(0.96);
+    expect(stats.slope).toBeLessThan(0.99);
+    expect(stats.driftWPerHour).toBeGreaterThan(2); // simulated +3.5W over 35min (~6W/h)
+    expect(stats.normalizedPower).toBeGreaterThan(stats.avgPower!);
+
+    const mmp = computeMmpTable(series, [crank.id, trainer.id], 0, series.x.length - 1);
+    const mmp5s = mmp.find((r) => r.durationSec === 5);
+    expect(mmp5s?.values[crank.id]).toBeGreaterThan(500);
+  });
+
+  it('preserves nulls during centered smoothing and computes exact constant NP', () => {
+    const smoothed = smoothSeries([100, 200, null, 200, 100], 3);
+    expect(smoothed[2]).toBeNull();
+    expect(smoothed[1]).toBe(150);
+
+    const constant = new Array<number | null>(120).fill(250);
+    expect(computeNormalizedPower(constant, 0, 119)).toBeCloseTo(250, 5);
+  });
+
+  it('parses real user MyWhoosh FIT file cleanly', () => {
+    const realFitPath = 'D:\\Users\\marta\\Downloads\\Za1VXNQK1agFX3tkvLAG0xpQl82VL00lE7ZRU6l8.fit';
+    const buf = readFileSync(realFitPath);
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    const activities = parseFitBuffer(ab, 'Za1VXNQK1agFX3tkvLAG0xpQl82VL00lE7ZRU6l8.fit', 0);
+
+    expect(activities.length).toBe(1);
+    expect(activities[0].rawRecordCount).toBe(1840);
+    expect(activities[0].hasPower).toBe(true);
+    expect(activities[0].hasHr).toBe(true);
+    expect(activities[0].hasCadence).toBe(true);
+    expect(activities[0].creator).toContain('MyWhoosh');
+  });
+});
