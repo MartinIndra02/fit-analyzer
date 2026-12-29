@@ -2,12 +2,12 @@ import { Decoder, Stream } from '@garmin/fitsdk';
 import type { ActivityFile, DeviceMeta, LapInfo, SamplePoint } from '../types';
 
 export const TRACK_COLORS = [
-  '#2563eb', // blue
-  '#dc2626', // red
-  '#16a34a', // green
-  '#d97706', // amber
-  '#9333ea', // purple
-  '#0891b2', // cyan
+  '#1d4ed8', // cobalt
+  '#ea580c', // signal orange
+  '#15803d', // emerald
+  '#b91c1c', // crimson
+  '#7c3aed', // violet
+  '#0e7490', // petrol
 ];
 
 let idCounter = 1;

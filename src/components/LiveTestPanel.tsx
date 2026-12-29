@@ -464,7 +464,22 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
 
       {bleError && (
         <div className="banner banner-error" style={{ margin: 0 }}>
-          <span>{bleError}</span>
+          <div>
+            <strong>{bleError}</strong>
+            {bleError.toLowerCase().includes('globally disabled') && (
+              <ol className="ble-help-list">
+                <li>
+                  <strong>Brave browser</strong> blocks Web Bluetooth by default. Open{' '}
+                  <span className="code-chip">brave://flags/#enable-web-bluetooth</span>, set it to{' '}
+                  <strong>Enabled</strong>, and relaunch Brave.
+                </li>
+                <li>
+                  Or open this page in <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>{' '}
+                  (Web Bluetooth works out of the box there).
+                </li>
+              </ol>
+            )}
+          </div>
           <button className="banner-close" onClick={() => setBleError(null)}>
             ×
           </button>
@@ -582,6 +597,11 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
                     {s.batteryPct !== null && <span>Bat: {s.batteryPct}%</span>}
                     {s.supportsErg && <span className="pill-ref">FTMS ERG</span>}
                     <span className={isFresh ? 'status-ok' : 'status-stale'}>
+                      <span
+                        className={`led ${
+                          !s.connected ? 'led-off' : isFresh ? 'led-live' : 'led-stale'
+                        }`}
+                      />
                       {!s.connected ? 'Disconnected' : isFresh ? 'Live' : 'No signal'}
                     </span>
                   </div>

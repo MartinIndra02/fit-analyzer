@@ -319,8 +319,12 @@ export function App() {
     >
       <header className="topbar">
         <div className="topbar-left">
-          <h1>FIT Dual-Recording Analyzer</h1>
-          <div className="segmented nav-tabs">
+          <div className="brand">
+            <span className="brand-mark" />
+            <h1>WATTBENCH</h1>
+            <span className="brand-sub">Dual-Power Lab</span>
+          </div>
+          <div className="nav-tabs">
             <button
               className={activeTab === 'analyze' ? 'active' : ''}
               onClick={() => setActiveTab('analyze')}
@@ -409,26 +413,101 @@ export function App() {
             role="button"
             tabIndex={0}
           >
-            <div className="dropzone-title">Drop 2 or more .FIT / .TCX / .GPX files here</div>
+            <div className="dropzone-kicker">INSTRUMENT BENCH · DUAL-RECORDING VERIFICATION</div>
+            <div className="dropzone-title">Drop 2 or more .FIT / .TCX / .GPX files</div>
             <div className="dropzone-sub">
-              Compare power meters, smart trainers, HR straps &amp; cadence sensors directly in your browser.
-              No files leave your computer.
+              Compare power meters, smart trainers, HR straps &amp; cadence on an exact 1-second grid —
+              or pair your BLE sensors directly for a live calibration test.
+            </div>
+            <div className="dropzone-specs">
+              <div>
+                <span>Precision</span>
+                1Hz raw · Null ≠ 0W
+              </div>
+              <div>
+                <span>Diagnostics</span>
+                Bias · OLS · Drift · MMP
+              </div>
+              <div>
+                <span>Privacy</span>
+                100% Local in Browser
+              </div>
             </div>
             <div className="dropzone-actions" onClick={(e) => e.stopPropagation()}>
               <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
-                Select Files
+                Select Activity Files
               </button>
               <button className="btn" onClick={() => setActiveTab('live')}>
                 Live BLE Sensor Test
               </button>
               <button className="btn" onClick={handleLoadDemo}>
-                Try Demo
+                Load Demo Dataset
               </button>
             </div>
           </div>
         </main>
       ) : (
         <main className="workspace">
+          {/* 4-Tile Telemetry Verdict Strip (first non-ref track vs Reference) */}
+          {(() => {
+            const cmp = statsList.find((s) => s.activityId !== activeRefId && s.overlapSamples >= 10);
+            const cmpAct = cmp ? activities.find((a) => a.id === cmp.activityId) : null;
+            if (!cmp || !cmpAct) return null;
+            const absPct = Math.abs(cmp.meanBiasPct ?? 0);
+            const biasTier = absPct > 3 ? 'verdict-high' : absPct > 1.5 ? 'verdict-med' : 'verdict-ok';
+            const r2Tier =
+              cmp.rSquared != null && cmp.rSquared >= 0.99
+                ? 'verdict-ok'
+                : cmp.rSquared != null && cmp.rSquared >= 0.97
+                ? 'verdict-med'
+                : 'verdict-high';
+            const driftAbs = Math.abs(cmp.driftWPerHour ?? 0);
+            const driftTier = driftAbs > 5 ? 'verdict-high' : driftAbs > 2.5 ? 'verdict-med' : 'verdict-ok';
+            return (
+              <section className="verdict-strip">
+                <div className={`verdict-tile ${biasTier}`}>
+                  <div className="verdict-label">Mean Bias · {cmpAct.name}</div>
+                  <div className="verdict-value">
+                    {fmtSigned(cmp.meanBiasW, 1, ' W')}{' '}
+                    <span style={{ fontSize: 15, fontWeight: 600 }}>
+                      ({fmtSigned(cmp.meanBiasPct, 2, '%')})
+                    </span>
+                  </div>
+                  <div className="verdict-sub">
+                    Median {fmtSigned(cmp.medianBiasW, 1, ' W')} · {cmp.overlapSamples.toLocaleString()} paired s
+                  </div>
+                </div>
+                <div className={`verdict-tile ${r2Tier}`}>
+                  <div className="verdict-label">Tracking Precision (R²)</div>
+                  <div className="verdict-value">{fmt(cmp.rSquared, 4)}</div>
+                  <div className="verdict-sub">
+                    MAE {fmt(cmp.maeW, 1, ' W')} · RMSE {fmt(cmp.rmseW, 1, ' W')}
+                  </div>
+                </div>
+                <div className="verdict-tile">
+                  <div className="verdict-label">Scale &amp; Zero-Offset (OLS)</div>
+                  <div className="verdict-value">
+                    {cmp.slope != null ? `${(cmp.slope * 100).toFixed(1)}%` : '—'}
+                  </div>
+                  <div className="verdict-sub">
+                    {cmp.slope != null && cmp.intercept != null
+                      ? `y = ${cmp.slope.toFixed(3)}x ${cmp.intercept >= 0 ? '+' : '−'} ${Math.abs(
+                          cmp.intercept
+                        ).toFixed(1)} W`
+                      : 'Insufficient overlap'}
+                  </div>
+                </div>
+                <div className={`verdict-tile ${driftTier}`}>
+                  <div className="verdict-label">Thermal / Time Drift</div>
+                  <div className="verdict-value">{fmtSigned(cmp.driftWPerHour, 1, ' W/h')}</div>
+                  <div className="verdict-sub">
+                    Dropouts: {cmp.dropouts}s · {zoomRange ? 'Zoomed window' : 'Full ride'}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
           {/* Loaded Tracks & Alignment Table */}
           <section className="card">
             <div className="section-header">
