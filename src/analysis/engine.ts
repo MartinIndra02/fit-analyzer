@@ -327,7 +327,8 @@ export function computeTrackStats(
   activityId: string,
   startIdx: number,
   endIdx: number,
-  minPowerForDrift = 50
+  minPowerForDrift = 50,
+  steadyStateOnly = false
 ): TrackSummaryStats {
   const track = aligned.tracks[activityId];
   const ref = aligned.tracks[refId];
@@ -435,6 +436,7 @@ export function computeTrackStats(
   let driftWPerHour: number | null = null;
   let within2Pct: number | null = null;
   let within5Pct: number | null = null;
+  let smoothingDetected = false;
 
   if (ref && activityId !== refId) {
     const refP = ref.power;
@@ -447,6 +449,9 @@ export function computeTrackStats(
     let tolTotal = 0;
     let tol2 = 0;
     let tol5 = 0;
+    let flatRefCnt = 0;
+    let flatTrkCnt = 0;
+    let roughCnt = 0;
 
     // For regression & correlation (exclude dual-zero coasting so 0,0 doesn't distort slope/intercept)
     let regN = 0;
@@ -467,6 +472,24 @@ export function computeTrackStats(
       const x = refP[i];
       const y = pArr[i];
       if (x === null || y === null) continue;
+
+      // Track flat-second ratio (|ΔP| <= 1 W/s) for ERG Power Smoothing detection (immune to step jumps)
+      if (i > s) {
+        const prevX = refP[i - 1];
+        const prevY = pArr[i - 1];
+        if (prevX !== null && prevY !== null && x >= 100 && prevX >= 100) {
+          if (Math.abs(x - prevX) <= 1) flatRefCnt++;
+          if (Math.abs(y - prevY) <= 1) flatTrkCnt++;
+          roughCnt++;
+        }
+      }
+
+      // Optional steady-state filter: exclude transient ramp/sprint seconds (|dRef/dt| > 15 W/s)
+      if (steadyStateOnly && i > s) {
+        const prevX = refP[i - 1];
+        if (prevX === null || Math.abs(x - prevX) > 15 || x < 30) continue;
+      }
+
       overlapSamples++;
       const d = y - x;
       diffs.push(d);
@@ -541,6 +564,15 @@ export function computeTrackStats(
       within2Pct = (tol2 / tolTotal) * 100;
       within5Pct = (tol5 / tolTotal) * 100;
     }
+
+    // Detect artificial ERG / Power Smoothing (e.g. Wahoo KICKR ERG smoothing)
+    if (roughCnt >= 30) {
+      const refFlatRatio = flatRefCnt / roughCnt;
+      const trkFlatRatio = flatTrkCnt / roughCnt;
+      if (trkFlatRatio >= 0.65 && refFlatRatio <= 0.35) {
+        smoothingDetected = true;
+      }
+    }
   }
 
   return {
@@ -574,6 +606,7 @@ export function computeTrackStats(
     driftWPerHour,
     within2Pct,
     within5Pct,
+    smoothingDetected,
   };
 }
 
@@ -785,5 +818,63 @@ export function exportAlignedCsv(
     }
     lines.push(row.join(','));
   }
+  return lines.join('\n');
+}
+
+export function buildMarkdownReport(
+  activities: ActivityFile[],
+  refId: string,
+  statsList: TrackSummaryStats[],
+  startIdx: number,
+  endIdx: number,
+  steadyStateOnly: boolean
+): string {
+  const ref = activities.find((a) => a.id === refId);
+  const lines: string[] = [];
+  lines.push(
+    `### Dual-Recording Summary (${formatDuration(startIdx)} – ${formatDuration(endIdx)}${
+      steadyStateOnly ? ' · Steady-State only' : ''
+    })`
+  );
+  if (ref) {
+    lines.push(`Reference: **${ref.name}**`);
+  }
+  lines.push('');
+  lines.push(
+    '| Track | Avg W | NP | Max W | Mean Bias | R² | RMSE | OLS Fit | Drift | ±2% / ±5% |'
+  );
+  lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+
+  for (const st of statsList) {
+    const act = activities.find((a) => a.id === st.activityId);
+    if (!act) continue;
+    const isRef = act.id === refId;
+    const calTag =
+      act.scalePct !== 100 || act.powerOffsetW !== 0
+        ? ` _(${act.scalePct}% ${act.powerOffsetW >= 0 ? '+' : ''}${act.powerOffsetW}W)_`
+        : '';
+    const name = `${act.name}${isRef ? ' (Ref)' : ''}${calTag}`;
+    const f = (v: number | null, d = 1) => (v == null ? '—' : v.toFixed(d));
+    const fs = (v: number | null, d = 1, s = '') =>
+      v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(d)}${s}`;
+    const bias = isRef ? 'baseline' : `${fs(st.meanBiasW, 1, 'W')} (${fs(st.meanBiasPct, 2, '%')})`;
+    const fit =
+      isRef || st.slope == null || st.intercept == null
+        ? '—'
+        : `${st.slope.toFixed(3)}x ${st.intercept >= 0 ? '+' : '−'} ${Math.abs(st.intercept).toFixed(1)}W`;
+    const tol =
+      isRef || st.within2Pct == null || st.within5Pct == null
+        ? '—'
+        : `${st.within2Pct.toFixed(0)}% / ${st.within5Pct.toFixed(0)}%`;
+    lines.push(
+      `| ${name} | ${f(st.avgPower)} | ${f(st.normalizedPower)} | ${f(st.maxPower, 0)} | ${bias} | ${
+        isRef ? '—' : f(st.rSquared, 4)
+      } | ${isRef ? '—' : `${f(st.rmseW)}W`} | ${fit} | ${
+        isRef ? '—' : fs(st.driftWPerHour, 1, ' W/h')
+      } | ${tol} |`
+    );
+  }
+  lines.push('');
+  lines.push('_Generated with [fit/analyzer](https://fit-analyzer-psi.vercel.app)_');
   return lines.join('\n');
 }

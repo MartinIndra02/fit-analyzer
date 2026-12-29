@@ -4,6 +4,7 @@ import { parseActivityFile, TRACK_COLORS } from './parsers/parseActivity';
 import {
   alignActivities,
   buildDeltaSeries,
+  buildMarkdownReport,
   computeCadenceBuckets,
   computeMmpTable,
   computePowerBuckets,
@@ -13,6 +14,7 @@ import {
   formatDuration,
   smoothSeries,
 } from './analysis/engine';
+import { exportTrackToFit } from './analysis/fitExporter';
 import { SyncedChart, type ChartSeriesSpec } from './components/SyncedChart';
 import { MmpSection } from './components/MmpSection';
 import { ScatterSection } from './components/ScatterSection';
@@ -38,6 +40,8 @@ export function App() {
   const [smoothSec, setSmoothSec] = useState<number>(3);
   const [deltaMode, setDeltaMode] = useState<'abs' | 'pct'>('abs');
   const [minPctPower, setMinPctPower] = useState<number>(50);
+  const [steadyStateOnly, setSteadyStateOnly] = useState<boolean>(false);
+  const [copiedMd, setCopiedMd] = useState<boolean>(false);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -267,9 +271,9 @@ export function App() {
   const statsList = useMemo<TrackSummaryStats[]>(() => {
     if (totalLen === 0) return [];
     return visibleActivities.map((a) =>
-      computeTrackStats(aligned, activeRefId, a.id, startIdx, endIdx, minPctPower)
+      computeTrackStats(aligned, activeRefId, a.id, startIdx, endIdx, minPctPower, steadyStateOnly)
     );
-  }, [aligned, visibleActivities, activeRefId, startIdx, endIdx, minPctPower, totalLen]);
+  }, [aligned, visibleActivities, activeRefId, startIdx, endIdx, minPctPower, steadyStateOnly, totalLen]);
 
   const statsById = useMemo(() => {
     const m: Record<string, TrackSummaryStats> = {};
@@ -332,6 +336,43 @@ export function App() {
     ).replace(/:/g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportFit = (act: ActivityFile) => {
+    if (totalLen === 0) return;
+    try {
+      const bytes = exportTrackToFit(act, aligned, startIdx, endIdx);
+      const copy = new Uint8Array(bytes);
+      const blob = new Blob([copy], { type: 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = act.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+      a.href = url;
+      a.download = `${safeName}.fit`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (statsList.length === 0) return;
+    const md = buildMarkdownReport(
+      activities,
+      activeRefId,
+      statsList,
+      startIdx,
+      endIdx,
+      steadyStateOnly
+    );
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopiedMd(true);
+      window.setTimeout(() => setCopiedMd(false), 2000);
+    } catch {
+      setErrorMsg('Clipboard access blocked by browser.');
+    }
   };
 
   const handleSelectLap = (lapIdxStr: string) => {
@@ -405,6 +446,9 @@ export function App() {
           </button>
           {activities.length > 0 && activeTab === 'analyze' && (
             <>
+              <button className="btn" onClick={handleCopyMarkdown}>
+                {copiedMd ? 'Copied!' : 'Copy Markdown'}
+              </button>
               <button className="btn" onClick={handleExportCsv}>
                 Export CSV
               </button>
@@ -469,6 +513,24 @@ export function App() {
         </main>
       ) : (
         <main className="workspace">
+          {/* Smoothing auto-detection banner */}
+          {(() => {
+            const smoothed = statsList
+              .filter((s) => s.smoothingDetected)
+              .map((s) => activities.find((a) => a.id === s.activityId)?.name)
+              .filter(Boolean);
+            if (smoothed.length === 0) return null;
+            return (
+              <div className="banner banner-warn" style={{ margin: 0 }}>
+                <span>
+                  <strong>ERG / Power Smoothing detected</strong> on{' '}
+                  <strong>{smoothed.join(', ')}</strong> — second-to-second variance is artificially
+                  flattened (e.g. Wahoo ERG Power Smoothing), which distorts R² and RMSE.
+                </span>
+              </div>
+            );
+          })()}
+
           {/* Compact comparison summary strip */}
           {(() => {
             const cmp = statsList.find((s) => s.activityId !== activeRefId && s.overlapSamples >= 10);
@@ -545,7 +607,7 @@ export function App() {
                     <th className="num" title="What-if scaling &amp; zero-offset simulation (e.g. +2.5% drivetrain loss)">
                       Scale % / Offset W
                     </th>
-                    <th style={{ width: 120 }}>Align</th>
+                    <th style={{ width: 148 }}>Actions</th>
                     <th style={{ width: 32 }}></th>
                   </tr>
                 </thead>
@@ -672,16 +734,25 @@ export function App() {
                         </div>
                       </td>
                       <td>
-                        {a.id === activeRefId ? (
-                          <span className="pill-ref">Baseline</span>
-                        ) : (
+                        <div className="inline-controls">
+                          {a.id === activeRefId ? (
+                            <span className="pill-ref">Baseline</span>
+                          ) : (
+                            <button
+                              className="btn btn-xs-text"
+                              onClick={() => handleAutoAlignTrack(a.id)}
+                            >
+                              Auto-Align
+                            </button>
+                          )}
                           <button
                             className="btn btn-xs-text"
-                            onClick={() => handleAutoAlignTrack(a.id)}
+                            title="Export this track (current zoom/offset/scale) as a .FIT file"
+                            onClick={() => handleExportFit(a)}
                           >
-                            Auto-Align
+                            .FIT
                           </button>
-                        )}
+                        </div>
                       </td>
                       <td>
                         <button
@@ -771,6 +842,17 @@ export function App() {
                   W
                 </label>
               )}
+              <label
+                className="check-pill"
+                title="Exclude rapid power transitions (|ΔP| > 15 W/s) from accuracy metrics so 1s lag does not skew RMSE/R²"
+              >
+                <input
+                  type="checkbox"
+                  checked={steadyStateOnly}
+                  onChange={(e) => setSteadyStateOnly(e.target.checked)}
+                />
+                Steady-State
+              </label>
             </div>
 
             <div className="toolbar-group">

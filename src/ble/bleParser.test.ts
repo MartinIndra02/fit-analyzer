@@ -3,6 +3,7 @@ import {
   computeCadenceFromCrank,
   encodeFtmsSetSimGrade,
   encodeFtmsSetTargetPower,
+  parseCalibrationResponse,
   parseCyclingPowerMeasurement,
   parseHeartRateMeasurement,
 } from './bleParser';
@@ -59,5 +60,22 @@ describe('BLE GATT decoders', () => {
     expect(view.getInt16(3, true)).toBe(350);
     expect(view.getUint8(5)).toBe(40);
     expect(view.getUint8(6)).toBe(51);
+  });
+
+  it('decodes Cycling Power Control Point (0x2A66) zero-offset response', () => {
+    const okBuf = new ArrayBuffer(5);
+    const v = new DataView(okBuf);
+    v.setUint8(0, 0x20);
+    v.setUint8(1, 0x0c);
+    v.setUint8(2, 0x01);
+    v.setInt16(3, 512, true);
+    expect(parseCalibrationResponse(v)).toEqual({
+      ok: true,
+      offset: 512,
+      message: 'Zero-offset OK (512)',
+    });
+
+    const failView = new DataView(new Uint8Array([0x20, 0x0c, 0x04]).buffer);
+    expect(parseCalibrationResponse(failView)?.ok).toBe(false);
   });
 });

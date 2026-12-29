@@ -4,6 +4,7 @@ import { parseCsvText, parseFitBuffer } from '../parsers/parseActivity';
 import { generateDemoActivities } from '../parsers/demoData';
 import {
   alignActivities,
+  buildMarkdownReport,
   computeCadenceBuckets,
   computeMmpTable,
   computeNormalizedPower,
@@ -11,6 +12,7 @@ import {
   findOptimalOffset,
   smoothSeries,
 } from './engine';
+import { exportTrackToFit } from './fitExporter';
 
 describe('Analysis engine', () => {
   it('auto-aligns shifted demo activities to exact 0-lag (-3s offset)', () => {
@@ -79,7 +81,7 @@ describe('Analysis engine', () => {
     expect(activities[0].creator).toContain('MyWhoosh');
   });
 
-  it('re-imports multi-track exported CSV into separate tracks', () => {
+  it('re-imports multi-track exported CSV, detects ERG smoothing, and round-trips .FIT export', () => {
     const csvPath = 'D:\\Users\\marta\\Downloads\\aligned-dual-recording-00-00_04-14.csv';
     const text = readFileSync(csvPath, 'utf-8');
     const tracks = parseCsvText(text, 'aligned-dual-recording-00-00_04-14.csv', 0);
@@ -88,5 +90,23 @@ describe('Analysis engine', () => {
     expect(tracks[1].name).toContain('KICKR CORE');
     expect(tracks[0].rawRecordCount).toBe(255);
     expect(tracks[1].rawRecordCount).toBe(255);
+
+    // KICKR CORE had Wahoo ERG Power Smoothing enabled -> must be flagged!
+    const { series } = alignActivities(tracks, 'timestamp');
+    const st = computeTrackStats(series, tracks[0].id, tracks[1].id, 0, series.x.length - 1);
+    expect(st.smoothingDetected).toBe(true);
+
+    // Markdown report generation
+    const md = buildMarkdownReport(tracks, tracks[0].id, [st], 0, series.x.length - 1, false);
+    expect(md).toContain('| Track | Avg W |');
+    expect(md).toContain('KICKR CORE');
+
+    // .FIT binary export round-trip
+    const fitBytes = exportTrackToFit(tracks[0], series, 0, series.x.length - 1);
+    const ab = fitBytes.buffer.slice(fitBytes.byteOffset, fitBytes.byteOffset + fitBytes.byteLength);
+    const reparsed = parseFitBuffer(ab, 'exported.fit', 0);
+    expect(reparsed.length).toBe(1);
+    expect(reparsed[0].rawRecordCount).toBe(255);
+    expect(reparsed[0].hasPower).toBe(true);
   });
 });

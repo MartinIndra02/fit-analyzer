@@ -1,16 +1,21 @@
 import {
   computeCadenceFromCrank,
+  CPS_REQUEST_MANUAL_CALIBRATION,
   encodeFtmsSetSimGrade,
   encodeFtmsSetTargetPower,
   FTMS_REQUEST_CONTROL,
+  FTMS_START_OR_RESUME,
+  parseCalibrationResponse,
   parseCyclingPowerMeasurement,
   parseHeartRateMeasurement,
+  type CalibrationResult,
   type CrankState,
 } from './bleParser';
 
 // Standard Bluetooth SIG UUIDs
 const CYCLING_POWER_SERVICE = 0x1818;
 const CYCLING_POWER_MEASUREMENT = 0x2a63;
+const CYCLING_POWER_CONTROL_POINT = 0x2a66;
 const HEART_RATE_SERVICE = 0x180d;
 const HEART_RATE_MEASUREMENT = 0x2a37;
 const FITNESS_MACHINE_SERVICE = 0x1826;
@@ -19,6 +24,7 @@ const BATTERY_SERVICE = 0x180f;
 const BATTERY_LEVEL = 0x2a19;
 
 export type SensorKind = 'power' | 'hr';
+export type ConnectionState = 'connected' | 'reconnecting' | 'disconnected';
 
 export interface LiveSensorReading {
   power: number | null;
@@ -36,15 +42,18 @@ export interface ConnectedBleSensor {
   kind: SensorKind;
   color: string;
   connected: boolean;
+  connectionState: ConnectionState;
   batteryPct: number | null;
   supportsErg: boolean;
+  supportsCalibration: boolean;
   reading: LiveSensorReading;
   disconnect: () => void;
   setErgWatts?: (watts: number) => Promise<void>;
   setSimGrade?: (gradePct: number) => Promise<void>;
+  calibrateZeroOffset?: () => Promise<CalibrationResult>;
 }
 
-// Minimal Web Bluetooth type declarations for strict TS without extra @types package
+// Minimal Web Bluetooth type declarations for strict TS
 interface BleDevice {
   id: string;
   name?: string;
@@ -70,6 +79,7 @@ interface BleRemoteGATTCharacteristic {
   writeValueWithResponse?(value: BufferSource): Promise<void>;
   writeValue(value: BufferSource): Promise<void>;
   addEventListener(type: string, listener: (ev: Event) => void): void;
+  removeEventListener(type: string, listener: (ev: Event) => void): void;
 }
 
 interface NavigatorBluetooth {
@@ -88,12 +98,21 @@ export function isWebBluetoothSupported(): boolean {
   return typeof navigator !== 'undefined' && getBluetooth() !== null;
 }
 
+async function writeChar(char: BleRemoteGATTCharacteristic, bytes: Uint8Array): Promise<void> {
+  const copy = new Uint8Array(bytes);
+  if (char.writeValueWithResponse) {
+    await char.writeValueWithResponse(copy);
+  } else {
+    await char.writeValue(copy);
+  }
+}
+
 let bleCounter = 1;
 
 export async function connectPowerSensor(
   color: string,
   onUpdate: (sensorId: string, reading: LiveSensorReading) => void,
-  onDisconnect: (sensorId: string) => void
+  onStateChange: (sensorId: string, state: ConnectionState) => void
 ): Promise<ConnectedBleSensor> {
   const bt = getBluetooth();
   if (!bt) {
@@ -109,10 +128,6 @@ export async function connectPowerSensor(
     throw new Error(`Device "${device.name ?? 'Power Meter'}" does not expose GATT.`);
   }
 
-  const server = await device.gatt.connect();
-  const cps = await server.getPrimaryService(CYCLING_POWER_SERVICE);
-  const cpChar = await cps.getCharacteristic(CYCLING_POWER_MEASUREMENT);
-
   const sensorId = `ble-pwr-${bleCounter++}`;
   let crankState: CrankState | null = null;
   let lastReading: LiveSensorReading = {
@@ -124,7 +139,14 @@ export async function connectPowerSensor(
     packetCount: 0,
   };
 
-  cpChar.addEventListener('characteristicvaluechanged', (ev: Event) => {
+  let manualDisconnect = false;
+  let reconnecting = false;
+  let ftmsCtrlChar: BleRemoteGATTCharacteristic | null = null;
+  let ftmsControlRequested = false;
+  let cpCtrlChar: BleRemoteGATTCharacteristic | null = null;
+  let batteryPct: number | null = null;
+
+  const handleCpPacket = (ev: Event) => {
     const target = ev.target as unknown as BleRemoteGATTCharacteristic;
     if (!target.value) return;
     const parsed = parseCyclingPowerMeasurement(target.value);
@@ -152,61 +174,150 @@ export async function connectPowerSensor(
       packetCount: lastReading.packetCount + 1,
     };
     onUpdate(sensorId, lastReading);
-  });
+  };
 
-  await cpChar.startNotifications();
+  const attachServices = async (server: BleRemoteGATTServer) => {
+    const cps = await server.getPrimaryService(CYCLING_POWER_SERVICE);
+    const cpChar = await cps.getCharacteristic(CYCLING_POWER_MEASUREMENT);
+    cpChar.addEventListener('characteristicvaluechanged', handleCpPacket);
+    await cpChar.startNotifications();
 
-  // Optional: read battery level
-  let batteryPct: number | null = null;
-  try {
-    const batSvc = await server.getPrimaryService(BATTERY_SERVICE);
-    const batChar = await batSvc.getCharacteristic(BATTERY_LEVEL);
-    const val = await batChar.readValue();
-    if (val.byteLength >= 1) batteryPct = val.getUint8(0);
-  } catch {
-    // Battery service optional
-  }
+    // Optional: Cycling Power Control Point (0x2A66) for Zero-Offset calibration
+    cpCtrlChar = null;
+    try {
+      cpCtrlChar = await cps.getCharacteristic(CYCLING_POWER_CONTROL_POINT);
+    } catch {
+      cpCtrlChar = null;
+    }
 
-  // Optional: detect FTMS Control Point for Slope/Sim & ERG control (e.g. Wahoo KICKR)
-  let supportsErg = false;
-  let setErgWatts: ((watts: number) => Promise<void>) | undefined;
-  let setSimGrade: ((gradePct: number) => Promise<void>) | undefined;
-  try {
-    const ftmsSvc = await server.getPrimaryService(FITNESS_MACHINE_SERVICE);
-    const ctrlChar = await ftmsSvc.getCharacteristic(FTMS_CONTROL_POINT);
-    let controlRequested = false;
+    // Optional: Battery level
+    try {
+      const batSvc = await server.getPrimaryService(BATTERY_SERVICE);
+      const batChar = await batSvc.getCharacteristic(BATTERY_LEVEL);
+      const val = await batChar.readValue();
+      if (val.byteLength >= 1) batteryPct = val.getUint8(0);
+    } catch {
+      // optional
+    }
 
-    const writeCmd = async (bytes: Uint8Array) => {
-      const copy = new Uint8Array(bytes);
-      if (ctrlChar.writeValueWithResponse) {
-        await ctrlChar.writeValueWithResponse(copy);
-      } else {
-        await ctrlChar.writeValue(copy);
+    // Optional: FTMS Control Point (0x2AD9) for Slope/Sim & ERG control
+    ftmsCtrlChar = null;
+    ftmsControlRequested = false;
+    try {
+      const ftmsSvc = await server.getPrimaryService(FITNESS_MACHINE_SERVICE);
+      const ctrl = await ftmsSvc.getCharacteristic(FTMS_CONTROL_POINT);
+      // Enable indications on 0x2AD9 per FTMS spec (required by Tacx/Elite & some Wahoo firmwares)
+      try {
+        await ctrl.startNotifications();
+      } catch {
+        // some trainers don't require or allow indications
       }
-    };
+      ftmsCtrlChar = ctrl;
+    } catch {
+      ftmsCtrlChar = null;
+    }
+  };
 
-    const ensureControl = async () => {
-      if (!controlRequested) {
-        await writeCmd(FTMS_REQUEST_CONTROL);
-        controlRequested = true;
+  const server = await device.gatt.connect();
+  await attachServices(server);
+
+  const ensureFtmsControl = async () => {
+    if (!ftmsCtrlChar) throw new Error('Trainer does not support FTMS control.');
+    if (!ftmsControlRequested) {
+      await writeChar(ftmsCtrlChar, FTMS_REQUEST_CONTROL);
+      try {
+        await writeChar(ftmsCtrlChar, FTMS_START_OR_RESUME);
+      } catch {
+        // optional on some trainers
       }
-    };
+      ftmsControlRequested = true;
+    }
+  };
 
-    supportsErg = true;
-    setErgWatts = async (watts: number) => {
-      await ensureControl();
-      await writeCmd(encodeFtmsSetTargetPower(watts));
-    };
-    setSimGrade = async (gradePct: number) => {
-      await ensureControl();
-      await writeCmd(encodeFtmsSetSimGrade(gradePct));
-    };
-  } catch {
-    // Sensor is a pure power meter (e.g. Magene PES), no FTMS control
-  }
+  const supportsErg = ftmsCtrlChar !== null;
+  const supportsCalibration = cpCtrlChar !== null;
 
+  const setErgWatts = supportsErg
+    ? async (watts: number) => {
+        await ensureFtmsControl();
+        if (ftmsCtrlChar) await writeChar(ftmsCtrlChar, encodeFtmsSetTargetPower(watts));
+      }
+    : undefined;
+
+  const setSimGrade = supportsErg
+    ? async (gradePct: number) => {
+        await ensureFtmsControl();
+        if (ftmsCtrlChar) await writeChar(ftmsCtrlChar, encodeFtmsSetSimGrade(gradePct));
+      }
+    : undefined;
+
+  const calibrateZeroOffset = supportsCalibration
+    ? async (): Promise<CalibrationResult> => {
+        if (!cpCtrlChar) return { ok: false, message: 'Calibration characteristic unavailable.' };
+        try {
+          await cpCtrlChar.startNotifications();
+        } catch {
+          // may already be started
+        }
+        return new Promise<CalibrationResult>((resolve) => {
+          const timeoutId = window.setTimeout(() => {
+            cpCtrlChar?.removeEventListener('characteristicvaluechanged', onResp);
+            resolve({ ok: false, message: 'Calibration timed out (stop pedaling & retry).' });
+          }, 10000);
+
+          const onResp = (ev: Event) => {
+            const target = ev.target as unknown as BleRemoteGATTCharacteristic;
+            if (!target.value) return;
+            const res = parseCalibrationResponse(target.value);
+            if (res) {
+              window.clearTimeout(timeoutId);
+              cpCtrlChar?.removeEventListener('characteristicvaluechanged', onResp);
+              resolve(res);
+            }
+          };
+
+          cpCtrlChar!.addEventListener('characteristicvaluechanged', onResp);
+          writeChar(cpCtrlChar!, CPS_REQUEST_MANUAL_CALIBRATION).catch((err) => {
+            window.clearTimeout(timeoutId);
+            cpCtrlChar?.removeEventListener('characteristicvaluechanged', onResp);
+            resolve({
+              ok: false,
+              message: err instanceof Error ? err.message : 'Failed to send calibration command.',
+            });
+          });
+        });
+      }
+    : undefined;
+
+  // Auto-reconnect with exponential backoff on unexpected drop
   device.addEventListener('gattserverdisconnected', () => {
-    onDisconnect(sensorId);
+    if (manualDisconnect) {
+      onStateChange(sensorId, 'disconnected');
+      return;
+    }
+    if (reconnecting) return;
+    reconnecting = true;
+    onStateChange(sensorId, 'reconnecting');
+
+    const delays = [1500, 3000, 6000];
+    (async () => {
+      for (const delay of delays) {
+        if (manualDisconnect) break;
+        await new Promise((r) => window.setTimeout(r, delay));
+        if (manualDisconnect || !device.gatt) break;
+        try {
+          const s = await device.gatt.connect();
+          await attachServices(s);
+          reconnecting = false;
+          onStateChange(sensorId, 'connected');
+          return;
+        } catch {
+          // retry next backoff
+        }
+      }
+      reconnecting = false;
+      onStateChange(sensorId, 'disconnected');
+    })();
   });
 
   return {
@@ -216,20 +327,24 @@ export async function connectPowerSensor(
     kind: 'power',
     color,
     connected: true,
+    connectionState: 'connected',
     batteryPct,
     supportsErg,
+    supportsCalibration,
     reading: lastReading,
     disconnect: () => {
-      if (server.connected) server.disconnect();
+      manualDisconnect = true;
+      if (device.gatt?.connected) device.gatt.disconnect();
     },
     setErgWatts,
     setSimGrade,
+    calibrateZeroOffset,
   };
 }
 
 export async function connectHeartRateSensor(
   onUpdate: (sensorId: string, reading: LiveSensorReading) => void,
-  onDisconnect: (sensorId: string) => void
+  onStateChange: (sensorId: string, state: ConnectionState) => void
 ): Promise<ConnectedBleSensor> {
   const bt = getBluetooth();
   if (!bt) {
@@ -245,11 +360,8 @@ export async function connectHeartRateSensor(
     throw new Error(`Device "${device.name ?? 'HR Monitor'}" does not expose GATT.`);
   }
 
-  const server = await device.gatt.connect();
-  const hrSvc = await server.getPrimaryService(HEART_RATE_SERVICE);
-  const hrChar = await hrSvc.getCharacteristic(HEART_RATE_MEASUREMENT);
-
   const sensorId = `ble-hr-${bleCounter++}`;
+  let manualDisconnect = false;
   let lastReading: LiveSensorReading = {
     power: null,
     cadence: null,
@@ -258,8 +370,9 @@ export async function connectHeartRateSensor(
     lastPacketMs: 0,
     packetCount: 0,
   };
+  let batteryPct: number | null = null;
 
-  hrChar.addEventListener('characteristicvaluechanged', (ev: Event) => {
+  const handleHrPacket = (ev: Event) => {
     const target = ev.target as unknown as BleRemoteGATTCharacteristic;
     if (!target.value) return;
     const hr = parseHeartRateMeasurement(target.value);
@@ -273,22 +386,49 @@ export async function connectHeartRateSensor(
       packetCount: lastReading.packetCount + 1,
     };
     onUpdate(sensorId, lastReading);
-  });
+  };
 
-  await hrChar.startNotifications();
+  const attachHr = async (server: BleRemoteGATTServer) => {
+    const hrSvc = await server.getPrimaryService(HEART_RATE_SERVICE);
+    const hrChar = await hrSvc.getCharacteristic(HEART_RATE_MEASUREMENT);
+    hrChar.addEventListener('characteristicvaluechanged', handleHrPacket);
+    await hrChar.startNotifications();
 
-  let batteryPct: number | null = null;
-  try {
-    const batSvc = await server.getPrimaryService(BATTERY_SERVICE);
-    const batChar = await batSvc.getCharacteristic(BATTERY_LEVEL);
-    const val = await batChar.readValue();
-    if (val.byteLength >= 1) batteryPct = val.getUint8(0);
-  } catch {
-    // optional
-  }
+    try {
+      const batSvc = await server.getPrimaryService(BATTERY_SERVICE);
+      const batChar = await batSvc.getCharacteristic(BATTERY_LEVEL);
+      const val = await batChar.readValue();
+      if (val.byteLength >= 1) batteryPct = val.getUint8(0);
+    } catch {
+      // optional
+    }
+  };
+
+  const server = await device.gatt.connect();
+  await attachHr(server);
 
   device.addEventListener('gattserverdisconnected', () => {
-    onDisconnect(sensorId);
+    if (manualDisconnect) {
+      onStateChange(sensorId, 'disconnected');
+      return;
+    }
+    onStateChange(sensorId, 'reconnecting');
+    (async () => {
+      for (const delay of [1500, 3000, 6000]) {
+        if (manualDisconnect) break;
+        await new Promise((r) => window.setTimeout(r, delay));
+        if (manualDisconnect || !device.gatt) break;
+        try {
+          const s = await device.gatt.connect();
+          await attachHr(s);
+          onStateChange(sensorId, 'connected');
+          return;
+        } catch {
+          // retry
+        }
+      }
+      onStateChange(sensorId, 'disconnected');
+    })();
   });
 
   return {
@@ -298,11 +438,14 @@ export async function connectHeartRateSensor(
     kind: 'hr',
     color: '#e11d48',
     connected: true,
+    connectionState: 'connected',
     batteryPct,
     supportsErg: false,
+    supportsCalibration: false,
     reading: lastReading,
     disconnect: () => {
-      if (server.connected) server.disconnect();
+      manualDisconnect = true;
+      if (device.gatt?.connected) device.gatt.disconnect();
     },
   };
 }

@@ -118,6 +118,7 @@ export interface TrackSummaryStats {
   driftWPerHour: number | null;
   within2Pct: number | null;
   within5Pct: number | null;
+  smoothingDetected: boolean;
 }
 
 export interface PowerBucketStat {

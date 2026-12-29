@@ -152,3 +152,38 @@ export function encodeFtmsSetSimGrade(gradePct: number): Uint8Array {
 }
 
 export const FTMS_REQUEST_CONTROL = new Uint8Array([0x00]);
+export const FTMS_START_OR_RESUME = new Uint8Array([0x07]);
+export const CPS_REQUEST_MANUAL_CALIBRATION = new Uint8Array([0x0c]);
+
+export interface CalibrationResult {
+  ok: boolean;
+  offset?: number;
+  message: string;
+}
+
+/**
+ * Decodes Cycling Power Control Point (0x2A66) response to Start Offset Compensation (0x0C).
+ * Format: [0x20 (Response Code), 0x0C (Request OpCode), responseValue (1=Success), optional sint16 LE offset].
+ */
+export function parseCalibrationResponse(data: DataView): CalibrationResult | null {
+  if (data.byteLength < 3) return null;
+  if (data.getUint8(0) !== 0x20 || data.getUint8(1) !== 0x0c) return null;
+  const status = data.getUint8(2);
+  if (status === 0x01) {
+    const offset = data.byteLength >= 5 ? data.getInt16(3, true) : undefined;
+    return {
+      ok: true,
+      offset,
+      message: offset !== undefined ? `Zero-offset OK (${offset})` : 'Zero-offset OK',
+    };
+  }
+  const reasons: Record<number, string> = {
+    0x02: 'Not supported by sensor',
+    0x03: 'Invalid parameter',
+    0x04: 'Calibration failed (stop pedaling & unclip)',
+  };
+  return {
+    ok: false,
+    message: reasons[status] ?? `Calibration failed (code ${status})`,
+  };
+}

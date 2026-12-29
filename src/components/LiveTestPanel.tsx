@@ -6,6 +6,7 @@ import {
   connectPowerSensor,
   isWebBluetoothSupported,
   type ConnectedBleSensor,
+  type ConnectionState,
   type LiveSensorReading,
 } from '../ble/bleManager';
 import { formatDuration } from '../analysis/engine';
@@ -23,9 +24,15 @@ interface RecordedBuffer {
   heartRate: (number | null)[];
 }
 
+interface SavedCheckpoint {
+  savedAt: number;
+  sensors: { id: string; name: string; color: string; supportsErg: boolean }[];
+  buffer: RecordedBuffer;
+}
+
 interface TestStep {
   mode: 'slope' | 'erg';
-  value: number; // % grade for slope, watts for erg
+  value: number;
   sec: number;
   cue: string;
 }
@@ -35,6 +42,8 @@ interface TestPreset {
   mode: 'slope' | 'erg';
   steps: TestStep[];
 }
+
+const CHECKPOINT_KEY = 'fit-analyzer-live-checkpoint-v1';
 
 const TEST_PRESETS: TestPreset[] = [
   {
@@ -72,6 +81,87 @@ const TEST_PRESETS: TestPreset[] = [
 
 const STALE_MS = 2500;
 
+function playBeep(freq: number, durationMs = 110, volume = 0.08): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.value = volume;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    window.setTimeout(() => {
+      osc.stop();
+      ctx.close().catch(() => {});
+    }, durationMs);
+  } catch {
+    // AudioContext blocked or unavailable
+  }
+}
+
+function buildActivitiesFromBuffer(
+  sensorMetas: { id: string; name: string; color: string; supportsErg: boolean }[],
+  buf: RecordedBuffer
+): ActivityFile[] {
+  const n = buf.timestamps.length;
+  if (n < 5) return [];
+  const startTime = buf.timestamps[0];
+  const endTime = buf.timestamps[n - 1];
+  const timestamps = new Float64Array(buf.timestamps);
+  const hasHr = buf.heartRate.some((v) => v !== null);
+
+  return sensorMetas
+    .filter((s) => buf.power[s.id] && buf.power[s.id].some((v) => v !== null))
+    .map((s) => {
+      const pArr = buf.power[s.id];
+      const cArr = buf.cadence[s.id] ?? new Array(n).fill(null);
+      const bArr = buf.leftBalance[s.id] ?? new Array(n).fill(null);
+      const missingSeconds = pArr.filter((v) => v === null).length;
+
+      return {
+        id: `live-${s.id}-${startTime}`,
+        name: s.name,
+        fileName: `${s.name}.live`,
+        format: 'demo',
+        color: s.color,
+        offsetSec: 0,
+        scalePct: 100,
+        powerOffsetW: 0,
+        visible: true,
+        startTime,
+        endTime,
+        durationSec: n - 1,
+        grid: {
+          timestamps,
+          power: [...pArr],
+          heartRate: [...buf.heartRate],
+          cadence: [...cArr],
+          speed: new Array(n).fill(null),
+          altitude: new Array(n).fill(null),
+          leftBalance: [...bArr],
+          temperature: new Array(n).fill(null),
+        },
+        rawRecordCount: n - missingSeconds,
+        missingSeconds,
+        hasPower: true,
+        hasHr,
+        hasCadence: cArr.some((v) => v !== null),
+        hasSpeed: false,
+        hasAltitude: false,
+        hasBalance: bArr.some((v) => v !== null),
+        creator: `Live BLE (${s.supportsErg ? 'FTMS Trainer' : 'Power Meter'})`,
+        devices: [],
+        laps: [],
+      };
+    });
+}
+
 export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPanelProps) {
   const [stage, setStage] = useState<'pairing' | 'test'>('pairing');
   const [browserNote, setBrowserNote] = useState<{
@@ -80,21 +170,26 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     detail: string;
   } | null>(null);
 
-  // Explicit pairing slots (2 main + optional extra power sources for 3+ way comparisons)
+  // Explicit pairing slots
   const [primarySensor, setPrimarySensor] = useState<ConnectedBleSensor | null>(null);
   const [secondarySensor, setSecondarySensor] = useState<ConnectedBleSensor | null>(null);
   const [extraSensors, setExtraSensors] = useState<ConnectedBleSensor[]>([]);
   const [hrSensor, setHrSensor] = useState<ConnectedBleSensor | null>(null);
 
   const [connectingSlot, setConnectingSlot] = useState<'primary' | 'secondary' | 'extra' | 'hr' | null>(null);
+  const [calibratingId, setCalibratingId] = useState<string | null>(null);
+  const [calibMessages, setCalibMessages] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [bleError, setBleError] = useState<string | null>(null);
+  const [recoveredCheckpoint, setRecoveredCheckpoint] = useState<SavedCheckpoint | null>(null);
 
   // Recording state
   const [isRecording, setIsRecording] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [smoothingWarnSensor, setSmoothingWarnSensor] = useState<string | null>(null);
 
-  // Trainer control state (defaults to Slope % to avoid ERG smoothing distortion)
+  // Trainer control state
   const [trainerMode, setTrainerMode] = useState<'slope' | 'erg'>('slope');
   const [slopeGrade, setSlopeGrade] = useState<number>(2);
   const [ergWatts, setErgWatts] = useState<number>(150);
@@ -102,6 +197,9 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   const [activePresetIdx, setActivePresetIdx] = useState<number | null>(null);
   const [presetStepIdx, setPresetStepIdx] = useState<number>(0);
   const [presetStepRemaining, setPresetStepRemaining] = useState<number>(0);
+
+  const soundRef = useRef(soundEnabled);
+  soundRef.current = soundEnabled;
 
   const slotsRef = useRef<{
     primary: ConnectedBleSensor | null;
@@ -132,11 +230,29 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   ];
   const ergSensor = pairedPowerSensors.find((s) => s.supportsErg && s.connected) ?? null;
 
+  // Check for recovered checkpoint on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(CHECKPOINT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SavedCheckpoint;
+        if (parsed?.buffer?.timestamps?.length >= 5) {
+          setRecoveredCheckpoint(parsed);
+        } else {
+          localStorage.removeItem(CHECKPOINT_KEY);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   // Detect browser / platform Web Bluetooth quirks proactively
   useEffect(() => {
     let cancelled = false;
     const ua = navigator.userAgent || '';
-    const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isIos =
+      /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const isFirefox = /Firefox\//.test(ua);
     const isSafari = /Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua);
     const isLinux = /Linux/.test(ua) && !/Android/.test(ua);
@@ -162,7 +278,6 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
       return;
     }
 
-    // Check Brave (exposes navigator.bluetooth but blocks it globally by default)
     const navBrave = (navigator as Navigator & { brave?: { isBrave?: () => Promise<boolean> } }).brave;
     if (navBrave?.isBrave) {
       navBrave
@@ -192,6 +307,46 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     };
   }, [supported]);
 
+  // Screen Wake Lock while on live test screen so laptop/phone doesn't sleep & throttle 1Hz timer
+  useEffect(() => {
+    if (stage !== 'test') return;
+    const navWake = navigator as Navigator & {
+      wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> };
+    };
+    if (!navWake.wakeLock) return;
+
+    let sentinel: { release(): Promise<void> } | null = null;
+    const acquire = async () => {
+      try {
+        sentinel = await navWake.wakeLock!.request('screen');
+      } catch {
+        // ignore if denied
+      }
+    };
+    acquire();
+
+    const onVis = () => {
+      if (document.visibilityState === 'visible') acquire();
+    };
+    document.addEventListener('visibilitychange', onVis);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      sentinel?.release().catch(() => {});
+    };
+  }, [stage]);
+
+  // Warn before accidentally closing/refreshing tab during an active recording
+  useEffect(() => {
+    if (!isRecording && elapsedSec < 5) return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [isRecording, elapsedSec]);
+
   // Disconnect on unmount
   useEffect(() => {
     return () => {
@@ -216,7 +371,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     return () => window.clearInterval(id);
   }, []);
 
-  // 1Hz recording loop
+  // 1Hz recording loop + 10s localStorage checkpoint + live ERG smoothing detector
   useEffect(() => {
     if (!isRecording) return;
 
@@ -231,11 +386,13 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
 
       buf.timestamps.push(tsSec);
       const { primary, secondary, extras, hr } = slotsRef.current;
+      const allPwr = [primary, secondary, ...extras].filter(
+        (s): s is ConnectedBleSensor => s !== null
+      );
       const hrFresh = hr && hr.connected && nowMs - hr.reading.lastPacketMs <= STALE_MS;
       buf.heartRate.push(hrFresh ? hr.reading.heartRate : null);
 
-      for (const s of [primary, secondary, ...extras]) {
-        if (!s) continue;
+      for (const s of allPwr) {
         if (!buf.power[s.id]) {
           const padLen = buf.timestamps.length - 1;
           buf.power[s.id] = new Array(padLen).fill(null);
@@ -248,13 +405,64 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
         buf.leftBalance[s.id].push(fresh ? s.reading.leftBalance : null);
       }
 
-      setElapsedSec(buf.timestamps.length);
+      const len = buf.timestamps.length;
+      setElapsedSec(len);
+
+      // Auto-checkpoint every 10s
+      if (len % 10 === 0 && len >= 10) {
+        try {
+          const ckpt: SavedCheckpoint = {
+            savedAt: nowMs,
+            sensors: allPwr.map((s) => ({
+              id: s.id,
+              name: s.name,
+              color: s.color,
+              supportsErg: s.supportsErg,
+            })),
+            buffer: buf,
+          };
+          localStorage.setItem(CHECKPOINT_KEY, JSON.stringify(ckpt));
+        } catch {
+          // quota exceeded or disabled
+        }
+      }
+
+      // Live ERG Power Smoothing check over last 15s
+      if (len >= 15 && primary && allPwr.length >= 2) {
+        const refSlice = (buf.power[primary.id] ?? []).slice(-15).filter((v): v is number => v !== null && v >= 80);
+        if (refSlice.length >= 12) {
+          const refMean = refSlice.reduce((a, b) => a + b, 0) / refSlice.length;
+          const refSd = Math.sqrt(
+            refSlice.reduce((a, b) => a + (b - refMean) ** 2, 0) / refSlice.length
+          );
+          let detected: string | null = null;
+          if (refSd > 4.5) {
+            for (const other of allPwr) {
+              if (other.id === primary.id) continue;
+              const oSlice = (buf.power[other.id] ?? [])
+                .slice(-15)
+                .filter((v): v is number => v !== null && v >= 80);
+              if (oSlice.length >= 12) {
+                const oMean = oSlice.reduce((a, b) => a + b, 0) / oSlice.length;
+                const oSd = Math.sqrt(
+                  oSlice.reduce((a, b) => a + (b - oMean) ** 2, 0) / oSlice.length
+                );
+                if (oSd < 1.3) {
+                  detected = other.name;
+                  break;
+                }
+              }
+            }
+          }
+          setSmoothingWarnSensor(detected);
+        }
+      }
     }, 250);
 
     return () => window.clearInterval(timer);
   }, [isRecording]);
 
-  // Automated structured test driver (supports both Slope and ERG presets)
+  // Automated structured test driver + 3-2-1 audio cues
   useEffect(() => {
     if (activePresetIdx === null || !ergSensor) return;
     const preset = TEST_PRESETS[activePresetIdx];
@@ -262,15 +470,26 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
 
     const timer = window.setInterval(() => {
       setPresetStepRemaining((rem) => {
-        if (rem > 1) return rem - 1;
+        if (rem > 1) {
+          const nextRem = rem - 1;
+          if (soundRef.current && nextRem <= 3 && nextRem >= 1) {
+            playBeep(660, 80, 0.06);
+          }
+          return nextRem;
+        }
         const nextIdx = presetStepIdx + 1;
         if (nextIdx >= preset.steps.length) {
           setActivePresetIdx(null);
           setTrainerStatus('Test finished');
+          if (soundRef.current) {
+            playBeep(880, 120, 0.08);
+            window.setTimeout(() => playBeep(1100, 180, 0.08), 150);
+          }
           return 0;
         }
         setPresetStepIdx(nextIdx);
         const step = preset.steps[nextIdx];
+        if (soundRef.current) playBeep(920, 140, 0.08);
         if (step.mode === 'slope') {
           setTrainerMode('slope');
           setSlopeGrade(step.value);
@@ -374,27 +593,36 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     reading: LiveSensorReading
   ) => {
     const updater = (prev: ConnectedBleSensor | null) =>
-      prev && prev.id === sensorId ? { ...prev, reading, connected: true } : prev;
+      prev && prev.id === sensorId
+        ? { ...prev, reading, connected: true, connectionState: 'connected' as ConnectionState }
+        : prev;
     if (slot === 'primary') setPrimarySensor(updater);
     else if (slot === 'secondary') setSecondarySensor(updater);
     else if (slot === 'extra') {
       setExtraSensors((prev) =>
-        prev.map((s) => (s.id === sensorId ? { ...s, reading, connected: true } : s))
+        prev.map((s) =>
+          s.id === sensorId ? { ...s, reading, connected: true, connectionState: 'connected' } : s
+        )
       );
     } else setHrSensor(updater);
   };
 
-  const markSlotDisconnected = (
+  const updateSlotState = (
     slot: 'primary' | 'secondary' | 'extra' | 'hr',
-    sensorId: string
+    sensorId: string,
+    state: ConnectionState
   ) => {
+    if (state !== 'connected' && soundRef.current) {
+      playBeep(320, 120, 0.08);
+    }
+    const connected = state === 'connected';
     const updater = (prev: ConnectedBleSensor | null) =>
-      prev && prev.id === sensorId ? { ...prev, connected: false } : prev;
+      prev && prev.id === sensorId ? { ...prev, connected, connectionState: state } : prev;
     if (slot === 'primary') setPrimarySensor(updater);
     else if (slot === 'secondary') setSecondarySensor(updater);
     else if (slot === 'extra') {
       setExtraSensors((prev) =>
-        prev.map((s) => (s.id === sensorId ? { ...s, connected: false } : s))
+        prev.map((s) => (s.id === sensorId ? { ...s, connected, connectionState: state } : s))
       );
     } else setHrSensor(updater);
   };
@@ -407,7 +635,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
         hrSensor?.disconnect();
         const sensor = await connectHeartRateSensor(
           (id, r) => updateSlotReading('hr', id, r),
-          (id) => markSlotDisconnected('hr', id)
+          (id, st) => updateSlotState('hr', id, st)
         );
         setHrSensor(sensor);
       } else {
@@ -424,12 +652,19 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
         const sensor = await connectPowerSensor(
           color,
           (id, r) => updateSlotReading(slot, id, r),
-          (id) => markSlotDisconnected(slot, id)
+          (id, st) => updateSlotState(slot, id, st)
         );
 
         const existingIds = new Set(
           pairedPowerSensors
-            .filter((s) => s.connected && (slot === 'extra' || (slot === 'primary' ? s.id !== primarySensor?.id : s.id !== secondarySensor?.id)))
+            .filter(
+              (s) =>
+                s.connected &&
+                (slot === 'extra' ||
+                  (slot === 'primary'
+                    ? s.id !== primarySensor?.id
+                    : s.id !== secondarySensor?.id))
+            )
             .map((s) => s.deviceId)
         );
         if (existingIds.has(sensor.deviceId)) {
@@ -450,6 +685,21 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     } finally {
       setConnectingSlot(null);
     }
+  };
+
+  const handleZeroOffset = async (sensor: ConnectedBleSensor) => {
+    if (!sensor.calibrateZeroOffset) return;
+    setCalibratingId(sensor.id);
+    setCalibMessages((prev) => ({
+      ...prev,
+      [sensor.id]: { ok: true, text: 'Calibrating… keep pedals still' },
+    }));
+    const res = await sensor.calibrateZeroOffset();
+    setCalibMessages((prev) => ({
+      ...prev,
+      [sensor.id]: { ok: res.ok, text: res.message },
+    }));
+    setCalibratingId(null);
   };
 
   const handleUnpairExtra = (id: string) => {
@@ -505,7 +755,10 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     }
   };
 
-  const handleStartRecording = () => {
+  const handleResetRecording = () => {
+    setIsRecording(false);
+    setActivePresetIdx(null);
+    setSmoothingWarnSensor(null);
     bufferRef.current = {
       timestamps: [],
       power: {},
@@ -519,13 +772,35 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
       bufferRef.current.leftBalance[s.id] = [];
     }
     setElapsedSec(0);
+    try {
+      localStorage.removeItem(CHECKPOINT_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStartOrResume = () => {
+    if (elapsedSec === 0) {
+      bufferRef.current = {
+        timestamps: [],
+        power: {},
+        cadence: {},
+        leftBalance: {},
+        heartRate: [],
+      };
+      for (const s of pairedPowerSensors) {
+        bufferRef.current.power[s.id] = [];
+        bufferRef.current.cadence[s.id] = [];
+        bufferRef.current.leftBalance[s.id] = [];
+      }
+    }
     setIsRecording(true);
   };
 
   const handleStartPreset = async (idx: number) => {
     const preset = TEST_PRESETS[idx];
     if (!preset || !ergSensor) return;
-    if (!isRecording) handleStartRecording();
+    if (!isRecording) handleStartOrResume();
     const first = preset.steps[0];
     setActivePresetIdx(idx);
     setPresetStepIdx(0);
@@ -543,68 +818,46 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     setIsRecording(false);
     setActivePresetIdx(null);
     const buf = bufferRef.current;
-    const n = buf.timestamps.length;
-    if (n < 5) {
+    if (buf.timestamps.length < 5) {
       setBleError('Record at least 5 seconds of data before analyzing.');
       return;
     }
 
-    const startTime = buf.timestamps[0];
-    const endTime = buf.timestamps[n - 1];
-    const timestamps = new Float64Array(buf.timestamps);
-    const hasHr = buf.heartRate.some((v) => v !== null);
-
-    const activities: ActivityFile[] = pairedPowerSensors
-      .filter((s) => buf.power[s.id] && buf.power[s.id].some((v) => v !== null))
-      .map((s) => {
-        const pArr = buf.power[s.id];
-        const cArr = buf.cadence[s.id] ?? new Array(n).fill(null);
-        const bArr = buf.leftBalance[s.id] ?? new Array(n).fill(null);
-        const missingSeconds = pArr.filter((v) => v === null).length;
-
-        return {
-          id: `live-${s.id}-${startTime}`,
-          name: s.name,
-          fileName: `${s.name}.live`,
-          format: 'demo',
-          color: s.color,
-          offsetSec: 0,
-          scalePct: 100,
-          powerOffsetW: 0,
-          visible: true,
-          startTime,
-          endTime,
-          durationSec: n - 1,
-          grid: {
-            timestamps,
-            power: [...pArr],
-            heartRate: [...buf.heartRate],
-            cadence: [...cArr],
-            speed: new Array(n).fill(null),
-            altitude: new Array(n).fill(null),
-            leftBalance: [...bArr],
-            temperature: new Array(n).fill(null),
-          },
-          rawRecordCount: n - missingSeconds,
-          missingSeconds,
-          hasPower: true,
-          hasHr,
-          hasCadence: cArr.some((v) => v !== null),
-          hasSpeed: false,
-          hasAltitude: false,
-          hasBalance: bArr.some((v) => v !== null),
-          creator: `Live BLE (${s.supportsErg ? 'FTMS Trainer' : 'Power Meter'})`,
-          devices: [],
-          laps: [],
-        };
-      });
+    const activities = buildActivitiesFromBuffer(
+      pairedPowerSensors.map((s) => ({
+        id: s.id,
+        name: s.name,
+        color: s.color,
+        supportsErg: s.supportsErg,
+      })),
+      buf
+    );
 
     if (activities.length === 0) {
       setBleError('No valid power samples were recorded.');
       return;
     }
 
+    try {
+      localStorage.removeItem(CHECKPOINT_KEY);
+    } catch {
+      // ignore
+    }
     onFinishRecording(activities);
+  };
+
+  const handleLoadRecovered = () => {
+    if (!recoveredCheckpoint) return;
+    const acts = buildActivitiesFromBuffer(recoveredCheckpoint.sensors, recoveredCheckpoint.buffer);
+    try {
+      localStorage.removeItem(CHECKPOINT_KEY);
+    } catch {
+      // ignore
+    }
+    setRecoveredCheckpoint(null);
+    if (acts.length > 0) {
+      onFinishRecording(acts);
+    }
   };
 
   const computeLiveAvgBias = (sensorId: string): { biasW: number; biasPct: number } | null => {
@@ -666,6 +919,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     ) => {
       const fresh = isFreshSensor(sensor);
       const isConnecting = connectingSlot === slot;
+      const calMsg = sensor ? calibMessages[sensor.id] : null;
       return (
         <div className={`pair-slot ${sensor?.connected ? 'pair-slot-connected' : ''}`}>
           <div className="pair-slot-head">
@@ -706,7 +960,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
                   }}
                 />
                 <div className="inline-controls">
-                  {sensor.supportsErg && <span className="pill-ref">FTMS ERG</span>}
+                  {sensor.supportsErg && <span className="pill-ref">FTMS</span>}
                   {sensor.batteryPct !== null && (
                     <span className="muted mono">{sensor.batteryPct}%</span>
                   )}
@@ -724,16 +978,42 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
                 </span>
               </div>
 
+              {calMsg && (
+                <div className={calMsg.ok ? 'status-ok' : 'status-stale'} style={{ fontSize: 11 }}>
+                  {calMsg.text}
+                </div>
+              )}
+
               <div className="pair-slot-footer">
                 <span className={fresh ? 'status-ok' : 'status-stale'}>
                   <span
                     className={`led ${
-                      !sensor.connected ? 'led-off' : fresh ? 'led-live' : 'led-stale'
+                      sensor.connectionState === 'disconnected'
+                        ? 'led-off'
+                        : fresh
+                        ? 'led-live'
+                        : 'led-stale'
                     }`}
                   />
-                  {!sensor.connected ? 'Disconnected' : fresh ? 'Signal OK' : 'Waiting for data'}
+                  {sensor.connectionState === 'reconnecting'
+                    ? 'Reconnecting…'
+                    : !sensor.connected
+                    ? 'Disconnected'
+                    : fresh
+                    ? 'Signal OK'
+                    : 'Waiting for data'}
                 </span>
                 <div className="inline-controls">
+                  {sensor.supportsCalibration && sensor.connected && (
+                    <button
+                      className="btn btn-sm"
+                      disabled={calibratingId !== null}
+                      onClick={() => handleZeroOffset(sensor)}
+                      title="Run BLE zero-offset calibration (stop pedaling first)"
+                    >
+                      {calibratingId === sensor.id ? 'Calibrating…' : 'Zero-Offset'}
+                    </button>
+                  )}
                   <button
                     className="btn btn-sm"
                     disabled={connectingSlot !== null}
@@ -764,7 +1044,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
             <div>
               <h2>Pair Sensors</h2>
               <p className="muted" style={{ margin: '4px 0 0' }}>
-                Connect both power sources over Bluetooth, spin the pedals to verify signal, then
+                Connect your power sources over Bluetooth, spin the pedals to verify signal, then
                 start the test.
               </p>
             </div>
@@ -774,6 +1054,34 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
               </button>
             )}
           </div>
+
+          {recoveredCheckpoint && (
+            <div className="banner banner-info" style={{ margin: 0 }}>
+              <span>
+                Recovered interrupted BLE test ({formatDuration(recoveredCheckpoint.buffer.timestamps.length)}
+                , {recoveredCheckpoint.sensors.length} sensor
+                {recoveredCheckpoint.sensors.length > 1 ? 's' : ''}).
+              </span>
+              <div className="inline-controls">
+                <button className="btn btn-sm btn-primary" onClick={handleLoadRecovered}>
+                  Open in Analyzer
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    try {
+                      localStorage.removeItem(CHECKPOINT_KEY);
+                    } catch {
+                      // ignore
+                    }
+                    setRecoveredCheckpoint(null);
+                  }}
+                >
+                  Discard
+                </button>
+              </div>
+            </div>
+          )}
 
           {browserNote && (
             <div
@@ -808,12 +1116,12 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
             {renderPowerSlot(
               'secondary',
               'Secondary Power',
-              'e.g. Wahoo KICKR, Tacx, Elite (FTMS ERG auto-detected)',
+              'e.g. Wahoo KICKR, Tacx, Elite (FTMS auto-detected)',
               secondarySensor
             )}
           </div>
 
-          {/* Optional Extra Power Sources (3rd, 4th…) */}
+          {/* Optional Extra Power Sources */}
           <div className={`pair-hr-row ${extraSensors.length > 0 ? 'pair-slot-connected' : ''}`}>
             <div className="inline-controls">
               <strong>Additional Power Sources</strong>
@@ -846,12 +1154,23 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
                   )}
                   {s.supportsErg && <span className="pill-ref">FTMS</span>}
                 </div>
-                <button
-                  className="btn btn-sm btn-danger-ghost"
-                  onClick={() => handleUnpairExtra(s.id)}
-                >
-                  Unpair
-                </button>
+                <div className="inline-controls">
+                  {s.supportsCalibration && s.connected && (
+                    <button
+                      className="btn btn-sm"
+                      disabled={calibratingId !== null}
+                      onClick={() => handleZeroOffset(s)}
+                    >
+                      {calibratingId === s.id ? 'Calibrating…' : 'Zero-Offset'}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm btn-danger-ghost"
+                    onClick={() => handleUnpairExtra(s.id)}
+                  >
+                    Unpair
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -943,6 +1262,19 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     <div className="workspace">
       {errorBanner}
 
+      {smoothingWarnSensor && (
+        <div className="banner banner-warn" style={{ margin: 0 }}>
+          <span>
+            <strong>ERG Power Smoothing detected on {smoothingWarnSensor}</strong> — trainer power is
+            artificially flattened. Disable ERG Power Smoothing in the trainer app or switch to{' '}
+            <strong>Slope (%)</strong> mode for raw 1s comparison.
+          </span>
+          <button className="banner-close" onClick={() => setSmoothingWarnSensor(null)}>
+            ×
+          </button>
+        </div>
+      )}
+
       <div className="card toolbar">
         <div className="toolbar-group">
           <button
@@ -954,13 +1286,28 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
             ← Sensors
           </button>
           <span className="selection-badge mono">{formatDuration(elapsedSec)}</span>
+          <label className="check-pill" title="Audio beeps for test countdowns & signal drops">
+            <input
+              type="checkbox"
+              checked={soundEnabled}
+              onChange={(e) => setSoundEnabled(e.target.checked)}
+            />
+            Beeps
+          </label>
         </div>
 
         <div className="toolbar-group toolbar-right">
           {!isRecording ? (
-            <button className="btn btn-primary" onClick={handleStartRecording}>
-              {elapsedSec > 0 ? 'Restart Recording' : 'Start Recording'}
-            </button>
+            <>
+              <button className="btn btn-primary" onClick={handleStartOrResume}>
+                {elapsedSec > 0 ? 'Resume' : 'Start Recording'}
+              </button>
+              {elapsedSec > 0 && (
+                <button className="btn btn-sm btn-danger-ghost" onClick={handleResetRecording}>
+                  Reset
+                </button>
+              )}
+            </>
           ) : (
             <button className="btn btn-danger-ghost" onClick={() => setIsRecording(false)}>
               Pause
@@ -1001,8 +1348,22 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
                   )}
                 </div>
                 <span className={fresh ? 'status-ok' : 'status-stale'}>
-                  <span className={`led ${!s.connected ? 'led-off' : fresh ? 'led-live' : 'led-stale'}`} />
-                  {!s.connected ? 'Disconnected' : fresh ? 'Live' : 'No signal'}
+                  <span
+                    className={`led ${
+                      s.connectionState === 'disconnected'
+                        ? 'led-off'
+                        : fresh
+                        ? 'led-live'
+                        : 'led-stale'
+                    }`}
+                  />
+                  {s.connectionState === 'reconnecting'
+                    ? 'Reconnecting…'
+                    : !s.connected
+                    ? 'Disconnected'
+                    : fresh
+                    ? 'Live'
+                    : 'No signal'}
                 </span>
               </div>
 
@@ -1068,7 +1429,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
         )}
       </div>
 
-      {/* FTMS Trainer Control (Slope default + optional ERG + guided tests) */}
+      {/* FTMS Trainer Control */}
       {ergSensor && (
         <section className="card">
           <div className="section-header">
