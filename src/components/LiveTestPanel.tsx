@@ -24,7 +24,7 @@ interface RecordedBuffer {
 
 const STEP_PRESETS: { name: string; steps: { watts: number; sec: number }[] }[] = [
   {
-    name: '4-Step Calibration (150→300W · 4 min)',
+    name: '4-Step (150→300W · 4m)',
     steps: [
       { watts: 150, sec: 60 },
       { watts: 200, sec: 60 },
@@ -33,7 +33,7 @@ const STEP_PRESETS: { name: string; steps: { watts: number; sec: number }[] }[] 
     ],
   },
   {
-    name: '5-Step Extended (120→320W · 7.5 min)',
+    name: '5-Step (120→320W · 7.5m)',
     steps: [
       { watts: 120, sec: 90 },
       { watts: 170, sec: 90 },
@@ -47,10 +47,15 @@ const STEP_PRESETS: { name: string; steps: { watts: number; sec: number }[] }[] 
 const STALE_MS = 2500;
 
 export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
-  const [sensors, setSensors] = useState<ConnectedBleSensor[]>([]);
-  const [refSensorId, setRefSensorId] = useState<string>('');
+  const [stage, setStage] = useState<'pairing' | 'test'>('pairing');
+
+  // Explicit pairing slots
+  const [primarySensor, setPrimarySensor] = useState<ConnectedBleSensor | null>(null);
+  const [secondarySensor, setSecondarySensor] = useState<ConnectedBleSensor | null>(null);
+  const [hrSensor, setHrSensor] = useState<ConnectedBleSensor | null>(null);
+
+  const [connectingSlot, setConnectingSlot] = useState<'primary' | 'secondary' | 'hr' | null>(null);
   const [bleError, setBleError] = useState<string | null>(null);
-  const [connecting, setConnecting] = useState(false);
 
   // Recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -64,8 +69,12 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
   const [presetStepIdx, setPresetStepIdx] = useState<number>(0);
   const [presetStepRemaining, setPresetStepRemaining] = useState<number>(0);
 
-  const sensorsRef = useRef<ConnectedBleSensor[]>([]);
-  sensorsRef.current = sensors;
+  const slotsRef = useRef<{
+    primary: ConnectedBleSensor | null;
+    secondary: ConnectedBleSensor | null;
+    hr: ConnectedBleSensor | null;
+  }>({ primary: null, secondary: null, hr: null });
+  slotsRef.current = { primary: primarySensor, secondary: secondarySensor, hr: hrSensor };
 
   const bufferRef = useRef<RecordedBuffer>({
     timestamps: [],
@@ -77,19 +86,17 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const supported = isWebBluetoothSupported();
-  const powerSensors = sensors.filter((s) => s.kind === 'power');
-  const hrSensor = sensors.find((s) => s.kind === 'hr');
-  const ergSensor = powerSensors.find((s) => s.supportsErg && s.connected);
-  const activeRefId = powerSensors.some((s) => s.id === refSensorId)
-    ? refSensorId
-    : powerSensors[0]?.id ?? '';
+  const pairedPowerSensors = [primarySensor, secondarySensor].filter(
+    (s): s is ConnectedBleSensor => s !== null
+  );
+  const ergSensor = pairedPowerSensors.find((s) => s.supportsErg && s.connected) ?? null;
 
-  // Cleanup BLE connections on unmount
+  // Disconnect on unmount
   useEffect(() => {
     return () => {
-      for (const s of sensorsRef.current) {
+      for (const s of [slotsRef.current.primary, slotsRef.current.secondary, slotsRef.current.hr]) {
         try {
-          s.disconnect();
+          s?.disconnect();
         } catch {
           // ignore
         }
@@ -97,13 +104,13 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     };
   }, []);
 
-  // Periodic UI refresh for stale indicators & live sparkline
+  // Periodic UI refresh for stale signal detection
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 500);
     return () => window.clearInterval(id);
   }, []);
 
-  // 1Hz recording sampler
+  // 1Hz recording loop
   useEffect(() => {
     if (!isRecording) return;
 
@@ -112,21 +119,18 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
       const tsSec = Math.floor(nowMs / 1000);
       const buf = bufferRef.current;
 
-      // Avoid duplicate second ticks
       if (buf.timestamps.length > 0 && buf.timestamps[buf.timestamps.length - 1] >= tsSec) {
         return;
       }
 
       buf.timestamps.push(tsSec);
-      const currentSensors = sensorsRef.current;
-      const curHr = currentSensors.find((s) => s.kind === 'hr');
-      const hrFresh = curHr && curHr.connected && nowMs - curHr.reading.lastPacketMs <= STALE_MS;
-      buf.heartRate.push(hrFresh ? curHr.reading.heartRate : null);
+      const { primary, secondary, hr } = slotsRef.current;
+      const hrFresh = hr && hr.connected && nowMs - hr.reading.lastPacketMs <= STALE_MS;
+      buf.heartRate.push(hrFresh ? hr.reading.heartRate : null);
 
-      for (const s of currentSensors) {
-        if (s.kind !== 'power') continue;
+      for (const s of [primary, secondary]) {
+        if (!s) continue;
         if (!buf.power[s.id]) {
-          // Backfill nulls if sensor connected mid-recording
           const padLen = buf.timestamps.length - 1;
           buf.power[s.id] = new Array(padLen).fill(null);
           buf.cadence[s.id] = new Array(padLen).fill(null);
@@ -156,7 +160,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
         const nextIdx = presetStepIdx + 1;
         if (nextIdx >= preset.steps.length) {
           setActivePresetIdx(null);
-          setErgStatus('Step test finished!');
+          setErgStatus('Step test complete');
           return 0;
         }
         setPresetStepIdx(nextIdx);
@@ -173,6 +177,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
 
   // Draw live 90-second rolling power chart
   useEffect(() => {
+    if (stage !== 'test') return;
     const canvas = liveCanvasRef.current;
     if (!canvas) return;
     const buf = bufferRef.current;
@@ -181,7 +186,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
 
     const dpr = window.devicePixelRatio || 1;
     const cssW = canvas.clientWidth || 640;
-    const cssH = 160;
+    const cssH = 170;
     canvas.width = Math.floor(cssW * dpr);
     canvas.height = Math.floor(cssH * dpr);
     const ctx = canvas.getContext('2d');
@@ -195,7 +200,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     const count = n - startIdx;
 
     let maxW = 150;
-    for (const s of powerSensors) {
+    for (const s of pairedPowerSensors) {
       const arr = buf.power[s.id];
       if (!arr) continue;
       for (let i = startIdx; i < n; i++) {
@@ -209,8 +214,8 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     const pw = cssW - pad.left - pad.right;
     const ph = cssH - pad.top - pad.bottom;
 
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#e4e4e7';
+    ctx.fillStyle = '#71717a';
     ctx.font = '10px ui-monospace, monospace';
     for (let k = 0; k <= 3; k++) {
       const yv = (yMax * k) / 3;
@@ -223,11 +228,11 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
       ctx.fillText(`${Math.round(yv)}W`, pad.left - 5, py + 3);
     }
 
-    for (const s of powerSensors) {
+    for (const s of pairedPowerSensors) {
       const arr = buf.power[s.id];
       if (!arr) continue;
       ctx.strokeStyle = s.color;
-      ctx.lineWidth = s.id === activeRefId ? 2 : 1.5;
+      ctx.lineWidth = s.id === primarySensor?.id ? 2 : 1.5;
       ctx.beginPath();
       let started = false;
       for (let i = startIdx; i < n; i++) {
@@ -247,64 +252,91 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
       }
       ctx.stroke();
     }
-  }, [elapsedSec, powerSensors, activeRefId]);
+  }, [stage, elapsedSec, pairedPowerSensors, primarySensor]);
 
-  const handleReadingUpdate = (sensorId: string, reading: LiveSensorReading) => {
-    setSensors((prev) =>
-      prev.map((s) => (s.id === sensorId ? { ...s, reading, connected: true } : s))
-    );
+  const updateSlotReading = (
+    slot: 'primary' | 'secondary' | 'hr',
+    sensorId: string,
+    reading: LiveSensorReading
+  ) => {
+    const updater = (prev: ConnectedBleSensor | null) =>
+      prev && prev.id === sensorId ? { ...prev, reading, connected: true } : prev;
+    if (slot === 'primary') setPrimarySensor(updater);
+    else if (slot === 'secondary') setSecondarySensor(updater);
+    else setHrSensor(updater);
   };
 
-  const handleDisconnected = (sensorId: string) => {
-    setSensors((prev) =>
-      prev.map((s) => (s.id === sensorId ? { ...s, connected: false } : s))
-    );
+  const markSlotDisconnected = (slot: 'primary' | 'secondary' | 'hr', sensorId: string) => {
+    const updater = (prev: ConnectedBleSensor | null) =>
+      prev && prev.id === sensorId ? { ...prev, connected: false } : prev;
+    if (slot === 'primary') setPrimarySensor(updater);
+    else if (slot === 'secondary') setSecondarySensor(updater);
+    else setHrSensor(updater);
   };
 
-  const handleAddPower = async () => {
+  const handlePairSlot = async (slot: 'primary' | 'secondary' | 'hr') => {
     setBleError(null);
-    setConnecting(true);
+    setConnectingSlot(slot);
     try {
-      const color = TRACK_COLORS[powerSensors.length % TRACK_COLORS.length];
-      const sensor = await connectPowerSensor(color, handleReadingUpdate, handleDisconnected);
-      setSensors((prev) => {
-        if (prev.some((s) => s.deviceId === sensor.deviceId && s.connected)) {
+      if (slot === 'hr') {
+        hrSensor?.disconnect();
+        const sensor = await connectHeartRateSensor(
+          (id, r) => updateSlotReading('hr', id, r),
+          (id) => markSlotDisconnected('hr', id)
+        );
+        setHrSensor(sensor);
+      } else {
+        const color = slot === 'primary' ? TRACK_COLORS[0] : TRACK_COLORS[1];
+        const other = slot === 'primary' ? secondarySensor : primarySensor;
+        const existing = slot === 'primary' ? primarySensor : secondarySensor;
+        existing?.disconnect();
+
+        const sensor = await connectPowerSensor(
+          color,
+          (id, r) => updateSlotReading(slot, id, r),
+          (id) => markSlotDisconnected(slot, id)
+        );
+
+        if (other && other.deviceId === sensor.deviceId && other.connected) {
           sensor.disconnect();
-          return prev;
+          setBleError(
+            `"${sensor.name}" is already paired in the other slot. Choose a different power source.`
+          );
+          return;
         }
-        return [...prev, sensor];
-      });
-      if (!activeRefId) setRefSensorId(sensor.id);
+
+        if (slot === 'primary') setPrimarySensor(sensor);
+        else setSecondarySensor(sensor);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!msg.toLowerCase().includes('cancelled')) {
         setBleError(msg);
       }
     } finally {
-      setConnecting(false);
+      setConnectingSlot(null);
     }
   };
 
-  const handleAddHr = async () => {
-    setBleError(null);
-    setConnecting(true);
-    try {
-      const sensor = await connectHeartRateSensor(handleReadingUpdate, handleDisconnected);
-      setSensors((prev) => [...prev.filter((s) => s.kind !== 'hr'), sensor]);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('cancelled')) {
-        setBleError(msg);
-      }
-    } finally {
-      setConnecting(false);
+  const handleUnpairSlot = (slot: 'primary' | 'secondary' | 'hr') => {
+    if (slot === 'primary') {
+      primarySensor?.disconnect();
+      setPrimarySensor(null);
+    } else if (slot === 'secondary') {
+      secondarySensor?.disconnect();
+      setSecondarySensor(null);
+    } else {
+      hrSensor?.disconnect();
+      setHrSensor(null);
     }
   };
 
-  const handleDisconnectSensor = (id: string) => {
-    const s = sensors.find((x) => x.id === id);
-    s?.disconnect();
-    setSensors((prev) => prev.filter((x) => x.id !== id));
+  const handleSwapSlots = () => {
+    if (!primarySensor && !secondarySensor) return;
+    const p = primarySensor ? { ...primarySensor, color: TRACK_COLORS[1] } : null;
+    const s = secondarySensor ? { ...secondarySensor, color: TRACK_COLORS[0] } : null;
+    setPrimarySensor(s);
+    setSecondarySensor(p);
   };
 
   const handleApplyErg = async (watts: number) => {
@@ -313,23 +345,10 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     setErgWatts(clamped);
     try {
       await ergSensor.setErgWatts(clamped);
-      setErgStatus(`ERG target set to ${clamped} W on ${ergSensor.name}`);
+      setErgStatus(`ERG ${clamped} W`);
     } catch (err) {
       setBleError(`ERG command failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  };
-
-  const handleStartPreset = async (idx: number) => {
-    const preset = STEP_PRESETS[idx];
-    if (!preset || !ergSensor?.setErgWatts) return;
-    if (!isRecording) {
-      handleStartRecording();
-    }
-    setActivePresetIdx(idx);
-    setPresetStepIdx(0);
-    setPresetStepRemaining(preset.steps[0].sec);
-    await handleApplyErg(preset.steps[0].watts);
-    setErgStatus(`Step 1/${preset.steps.length}: ${preset.steps[0].watts} W`);
   };
 
   const handleStartRecording = () => {
@@ -340,13 +359,24 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
       leftBalance: {},
       heartRate: [],
     };
-    for (const s of powerSensors) {
+    for (const s of pairedPowerSensors) {
       bufferRef.current.power[s.id] = [];
       bufferRef.current.cadence[s.id] = [];
       bufferRef.current.leftBalance[s.id] = [];
     }
     setElapsedSec(0);
     setIsRecording(true);
+  };
+
+  const handleStartPreset = async (idx: number) => {
+    const preset = STEP_PRESETS[idx];
+    if (!preset || !ergSensor?.setErgWatts) return;
+    if (!isRecording) handleStartRecording();
+    setActivePresetIdx(idx);
+    setPresetStepIdx(0);
+    setPresetStepRemaining(preset.steps[0].sec);
+    await handleApplyErg(preset.steps[0].watts);
+    setErgStatus(`Step 1/${preset.steps.length}: ${preset.steps[0].watts} W`);
   };
 
   const handleStopAndAnalyze = () => {
@@ -364,7 +394,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     const timestamps = new Float64Array(buf.timestamps);
     const hasHr = buf.heartRate.some((v) => v !== null);
 
-    const activities: ActivityFile[] = powerSensors
+    const activities: ActivityFile[] = pairedPowerSensors
       .filter((s) => buf.power[s.id] && buf.power[s.id].some((v) => v !== null))
       .map((s) => {
         const pArr = buf.power[s.id];
@@ -412,20 +442,13 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
       return;
     }
 
-    // Put reference sensor first so it becomes baseline in Analyzer
-    activities.sort((a, b) => {
-      if (a.id.includes(activeRefId)) return -1;
-      if (b.id.includes(activeRefId)) return 1;
-      return 0;
-    });
-
     onFinishRecording(activities);
   };
 
-  // Compute live running average bias for each non-ref sensor
   const computeLiveAvgBias = (sensorId: string): { biasW: number; biasPct: number } | null => {
+    if (!primarySensor) return null;
     const buf = bufferRef.current;
-    const refArr = buf.power[activeRefId];
+    const refArr = buf.power[primarySensor.id];
     const tgtArr = buf.power[sensorId];
     if (!refArr || !tgtArr) return null;
     let sumRef = 0;
@@ -447,216 +470,370 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     };
   };
 
-  const refSensor = powerSensors.find((s) => s.id === activeRefId);
-  const refFreshPower =
-    refSensor && refSensor.connected && nowTick - refSensor.reading.lastPacketMs <= STALE_MS
-      ? refSensor.reading.power
-      : null;
+  const isFreshSensor = (s: ConnectedBleSensor | null) =>
+    Boolean(s && s.connected && nowTick - s.reading.lastPacketMs <= STALE_MS);
+
+  const errorBanner = bleError && (
+    <div className="banner banner-error" style={{ margin: 0 }}>
+      <div>
+        <strong>{bleError}</strong>
+        {bleError.toLowerCase().includes('globally disabled') && (
+          <ol className="ble-help-list">
+            <li>
+              <strong>Brave</strong> blocks Web Bluetooth on Windows by default. Search for{' '}
+              <span className="code-chip">Web Bluetooth API</span> in{' '}
+              <span className="code-chip">brave://flags</span> (not the Linux-only flag) — or open
+              this site in <strong>Edge</strong> or <strong>Chrome</strong>.
+            </li>
+          </ol>
+        )}
+      </div>
+      <button className="banner-close" onClick={() => setBleError(null)}>
+        ×
+      </button>
+    </div>
+  );
+
+  /* ── STAGE 1: DEDICATED PAIRING SCREEN ── */
+  if (stage === 'pairing') {
+    const renderPowerSlot = (
+      slot: 'primary' | 'secondary',
+      title: string,
+      subtitle: string,
+      sensor: ConnectedBleSensor | null
+    ) => {
+      const fresh = isFreshSensor(sensor);
+      const isConnecting = connectingSlot === slot;
+      return (
+        <div className={`pair-slot ${sensor?.connected ? 'pair-slot-connected' : ''}`}>
+          <div className="pair-slot-head">
+            <div>
+              <div className="pair-slot-title">
+                <span
+                  className="dot"
+                  style={{ background: slot === 'primary' ? TRACK_COLORS[0] : TRACK_COLORS[1] }}
+                />
+                {title}
+              </div>
+              <div className="pair-slot-sub">{subtitle}</div>
+            </div>
+            {sensor?.connected && <span className="pair-badge-ok">Paired</span>}
+          </div>
+
+          {!sensor ? (
+            <div className="pair-slot-body pair-slot-empty">
+              <button
+                className="btn btn-primary"
+                disabled={!supported || connectingSlot !== null}
+                onClick={() => handlePairSlot(slot)}
+              >
+                {isConnecting ? 'Searching…' : `Pair ${title}`}
+              </button>
+            </div>
+          ) : (
+            <div className="pair-slot-body">
+              <div className="pair-device-row">
+                <input
+                  type="text"
+                  className="inline-input"
+                  value={sensor.name}
+                  onChange={(e) => {
+                    const name = e.target.value;
+                    if (slot === 'primary') setPrimarySensor((p) => (p ? { ...p, name } : p));
+                    else setSecondarySensor((p) => (p ? { ...p, name } : p));
+                  }}
+                />
+                <div className="inline-controls">
+                  {sensor.supportsErg && <span className="pill-ref">FTMS ERG</span>}
+                  {sensor.batteryPct !== null && (
+                    <span className="muted mono">{sensor.batteryPct}%</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="pair-live-preview mono">
+                <span className="pair-watts">
+                  {fresh && sensor.reading.power !== null ? `${sensor.reading.power} W` : '— W'}
+                </span>
+                <span className="muted">
+                  {fresh && sensor.reading.cadence !== null
+                    ? `${sensor.reading.cadence} rpm`
+                    : 'Spin cranks to verify signal'}
+                </span>
+              </div>
+
+              <div className="pair-slot-footer">
+                <span className={fresh ? 'status-ok' : 'status-stale'}>
+                  <span
+                    className={`led ${
+                      !sensor.connected ? 'led-off' : fresh ? 'led-live' : 'led-stale'
+                    }`}
+                  />
+                  {!sensor.connected ? 'Disconnected' : fresh ? 'Signal OK' : 'Waiting for data'}
+                </span>
+                <div className="inline-controls">
+                  <button
+                    className="btn btn-sm"
+                    disabled={connectingSlot !== null}
+                    onClick={() => handlePairSlot(slot)}
+                  >
+                    Change
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger-ghost"
+                    onClick={() => handleUnpairSlot(slot)}
+                  >
+                    Unpair
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const pairedCount = pairedPowerSensors.filter((s) => s.connected).length;
+
+    return (
+      <div className="pairing-screen">
+        <div className="pairing-container">
+          <div className="pairing-header">
+            <div>
+              <h2>Pair Sensors</h2>
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                Connect both power sources over Bluetooth, spin the pedals to verify signal, then
+                start the test.
+              </p>
+            </div>
+            {(primarySensor || secondarySensor) && (
+              <button className="btn btn-sm" onClick={handleSwapSlots}>
+                Swap Primary / Secondary
+              </button>
+            )}
+          </div>
+
+          {!supported && (
+            <div className="banner banner-error" style={{ margin: 0 }}>
+              Web Bluetooth is not supported in this browser. Open this site in{' '}
+              <strong>Chrome</strong> or <strong>Edge</strong> over HTTPS.
+            </div>
+          )}
+
+          {errorBanner}
+
+          <div className="pair-grid">
+            {renderPowerSlot(
+              'primary',
+              'Primary Power (Ref)',
+              'e.g. Magene PES, Assioma, Garmin Rally',
+              primarySensor
+            )}
+            {renderPowerSlot(
+              'secondary',
+              'Secondary Power',
+              'e.g. Wahoo KICKR, Tacx, Elite (FTMS ERG auto-detected)',
+              secondarySensor
+            )}
+          </div>
+
+          {/* Optional HR Slot */}
+          <div className={`pair-hr-row ${hrSensor?.connected ? 'pair-slot-connected' : ''}`}>
+            <div className="inline-controls">
+              <strong>Heart Rate Monitor</strong>
+              <span className="muted">(optional)</span>
+              {hrSensor && (
+                <>
+                  <span>·</span>
+                  <span>{hrSensor.name}</span>
+                  <span className="mono">
+                    {isFreshSensor(hrSensor) && hrSensor.reading.heartRate !== null
+                      ? `${hrSensor.reading.heartRate} bpm`
+                      : '— bpm'}
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="inline-controls">
+              {!hrSensor ? (
+                <button
+                  className="btn btn-sm"
+                  disabled={!supported || connectingSlot !== null}
+                  onClick={() => handlePairSlot('hr')}
+                >
+                  {connectingSlot === 'hr' ? 'Searching…' : 'Pair HR'}
+                </button>
+              ) : (
+                <button
+                  className="btn btn-sm btn-danger-ghost"
+                  onClick={() => handleUnpairSlot('hr')}
+                >
+                  Unpair
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="pairing-footer">
+            <span className="muted">
+              {pairedCount === 0 && 'Pair at least 1 power source (2 for dual comparison).'}
+              {pairedCount === 1 && '1 of 2 power sources paired — you can pair the second one or continue.'}
+              {pairedCount === 2 && 'Both power sources paired and ready.'}
+            </span>
+            <button
+              className="btn btn-primary"
+              disabled={pairedCount === 0}
+              onClick={() => setStage('test')}
+            >
+              Continue to Live Test →
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ── STAGE 2: LIVE TEST SCREEN ── */
+  const refFreshPower = isFreshSensor(primarySensor) ? primarySensor!.reading.power : null;
 
   return (
     <div className="workspace">
-      {!supported && (
-        <div className="banner banner-error" style={{ margin: 0 }}>
-          Web Bluetooth is not available in this browser. Open this site in{' '}
-          <strong>Chrome</strong> or <strong>Edge</strong> (desktop or Android) over HTTPS to connect BLE power meters.
-        </div>
-      )}
+      {errorBanner}
 
-      {bleError && (
-        <div className="banner banner-error" style={{ margin: 0 }}>
-          <div>
-            <strong>{bleError}</strong>
-            {bleError.toLowerCase().includes('globally disabled') && (
-              <ol className="ble-help-list">
-                <li>
-                  <strong>Brave</strong> blocks Web Bluetooth on Windows by default. Search for{' '}
-                  <span className="code-chip">Web Bluetooth API</span> in{' '}
-                  <span className="code-chip">brave://flags</span> (not the Linux-only flag) — or
-                  open this site in <strong>Edge</strong> or <strong>Chrome</strong>.
-                </li>
-                <li>
-                  Or open this page in <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>{' '}
-                  (Web Bluetooth works out of the box there).
-                </li>
-              </ol>
-            )}
-          </div>
-          <button className="banner-close" onClick={() => setBleError(null)}>
-            ×
+      <div className="card toolbar">
+        <div className="toolbar-group">
+          <button
+            className="btn btn-sm"
+            disabled={isRecording}
+            onClick={() => setStage('pairing')}
+            title={isRecording ? 'Pause recording to change sensors' : 'Back to sensor pairing'}
+          >
+            ← Sensors
           </button>
-        </div>
-      )}
-
-      <section className="card">
-        <div className="section-header">
-          <h3>Live Dual-Power BLE Test</h3>
-          <div className="inline-controls">
-            <button
-              className="btn btn-primary"
-              disabled={!supported || connecting}
-              onClick={handleAddPower}
-            >
-              + Connect Power Meter (BLE)
-            </button>
-            <button
-              className="btn"
-              disabled={!supported || connecting}
-              onClick={handleAddHr}
-            >
-              + Connect HR Strap
-            </button>
-          </div>
+          <span className="selection-badge mono">{formatDuration(elapsedSec)}</span>
         </div>
 
-        <p className="muted" style={{ margin: '0 0 10px' }}>
-          Pair two BLE power sources directly (e.g. <strong>Magene PES</strong> + <strong>Wahoo KICKR</strong>).
-          Disconnect them from MyWhoosh/phone apps first if they only support 1 Bluetooth channel.
-        </p>
+        <div className="toolbar-group toolbar-right">
+          {!isRecording ? (
+            <button className="btn btn-primary" onClick={handleStartRecording}>
+              {elapsedSec > 0 ? 'Restart Recording' : 'Start Recording'}
+            </button>
+          ) : (
+            <button className="btn btn-danger-ghost" onClick={() => setIsRecording(false)}>
+              Pause
+            </button>
+          )}
+          {elapsedSec >= 5 && (
+            <button className="btn btn-primary" onClick={handleStopAndAnalyze}>
+              Stop &amp; Analyze ({elapsedSec}s)
+            </button>
+          )}
+        </div>
+      </div>
 
-        {powerSensors.length === 0 ? (
-          <div className="live-empty">
-            No power sensors connected yet. Click <strong>+ Connect Power Meter (BLE)</strong> to pair your first power meter, then click it again to pair the second one.
-          </div>
-        ) : (
-          <div className="sensor-grid">
-            {powerSensors.map((s) => {
-              const isFresh = s.connected && nowTick - s.reading.lastPacketMs <= STALE_MS;
-              const liveW = isFresh ? s.reading.power : null;
-              const isRef = s.id === activeRefId;
-              const liveDiffW =
-                !isRef && liveW !== null && refFreshPower !== null ? liveW - refFreshPower : null;
-              const liveDiffPct =
-                liveDiffW !== null && refFreshPower !== null && refFreshPower >= 30
-                  ? (liveDiffW / refFreshPower) * 100
-                  : null;
-              const runningBias = !isRef && isRecording ? computeLiveAvgBias(s.id) : null;
+      {/* Live Sensor Readouts */}
+      <div className="sensor-grid">
+        {pairedPowerSensors.map((s) => {
+          const fresh = isFreshSensor(s);
+          const liveW = fresh ? s.reading.power : null;
+          const isRef = s.id === primarySensor?.id;
+          const liveDiffW =
+            !isRef && liveW !== null && refFreshPower !== null ? liveW - refFreshPower : null;
+          const liveDiffPct =
+            liveDiffW !== null && refFreshPower !== null && refFreshPower >= 30
+              ? (liveDiffW / refFreshPower) * 100
+              : null;
+          const runningBias = !isRef && elapsedSec >= 3 ? computeLiveAvgBias(s.id) : null;
 
-              return (
-                <div key={s.id} className="sensor-card" style={{ borderTopColor: s.color }}>
-                  <div className="sensor-card-top">
-                    <div className="track-name-cell">
-                      <span className="dot" style={{ background: s.color }} />
-                      <input
-                        type="text"
-                        className="inline-input"
-                        style={{ minWidth: 130 }}
-                        value={s.name}
-                        onChange={(e) =>
-                          setSensors((prev) =>
-                            prev.map((x) => (x.id === s.id ? { ...x, name: e.target.value } : x))
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="inline-controls">
-                      <label className="check-pill">
-                        <input
-                          type="radio"
-                          name="liveRef"
-                          checked={isRef}
-                          onChange={() => setRefSensorId(s.id)}
-                        />
-                        Ref
-                      </label>
-                      <button
-                        className="btn-icon"
-                        title="Disconnect"
-                        onClick={() => handleDisconnectSensor(s.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="sensor-readout mono">
-                    <span className="big-watts">{liveW !== null ? liveW : '—'}</span>
-                    <span className="watts-unit">W</span>
-                    {liveDiffW !== null && (
-                      <span
-                        className={`diff-tag ${
-                          liveDiffPct !== null && Math.abs(liveDiffPct) > 3
-                            ? 'diff-high'
-                            : liveDiffPct !== null && Math.abs(liveDiffPct) > 1.5
-                            ? 'diff-med'
-                            : 'diff-ok'
-                        }`}
-                      >
-                        {liveDiffW >= 0 ? '+' : ''}
-                        {liveDiffW}W
-                        {liveDiffPct !== null
-                          ? ` (${liveDiffPct >= 0 ? '+' : ''}${liveDiffPct.toFixed(1)}%)`
-                          : ''}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="sensor-meta mono">
-                    <span>Cad: {isFresh && s.reading.cadence !== null ? `${s.reading.cadence} rpm` : '—'}</span>
-                    {s.reading.leftBalance !== null && (
-                      <span>L/R: {s.reading.leftBalance.toFixed(0)}/{(100 - s.reading.leftBalance).toFixed(0)}%</span>
-                    )}
-                    {s.batteryPct !== null && <span>Bat: {s.batteryPct}%</span>}
-                    {s.supportsErg && <span className="pill-ref">FTMS ERG</span>}
-                    <span className={isFresh ? 'status-ok' : 'status-stale'}>
-                      <span
-                        className={`led ${
-                          !s.connected ? 'led-off' : isFresh ? 'led-live' : 'led-stale'
-                        }`}
-                      />
-                      {!s.connected ? 'Disconnected' : isFresh ? 'Live' : 'No signal'}
+          return (
+            <div key={s.id} className="sensor-card">
+              <div className="sensor-card-top">
+                <div className="track-name-cell">
+                  <span className="dot" style={{ background: s.color }} />
+                  <strong>{s.name}</strong>
+                  {isRef && (
+                    <span className="pill-ref" style={{ marginLeft: 6 }}>
+                      Ref
                     </span>
-                  </div>
-
-                  {runningBias && (
-                    <div className="sensor-bias mono">
-                      Session bias vs Ref:{' '}
-                      <strong>
-                        {runningBias.biasW >= 0 ? '+' : ''}
-                        {runningBias.biasW.toFixed(1)} W ({runningBias.biasPct >= 0 ? '+' : ''}
-                        {runningBias.biasPct.toFixed(2)}%)
-                      </strong>
-                    </div>
                   )}
                 </div>
-              );
-            })}
-
-            {hrSensor && (
-              <div className="sensor-card" style={{ borderTopColor: '#e11d48' }}>
-                <div className="sensor-card-top">
-                  <strong>{hrSensor.name} (HR)</strong>
-                  <button
-                    className="btn-icon"
-                    title="Disconnect"
-                    onClick={() => handleDisconnectSensor(hrSensor.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-                <div className="sensor-readout mono">
-                  <span className="big-watts">
-                    {hrSensor.connected && nowTick - hrSensor.reading.lastPacketMs <= STALE_MS
-                      ? hrSensor.reading.heartRate ?? '—'
-                      : '—'}
-                  </span>
-                  <span className="watts-unit">bpm</span>
-                </div>
+                <span className={fresh ? 'status-ok' : 'status-stale'}>
+                  <span className={`led ${!s.connected ? 'led-off' : fresh ? 'led-live' : 'led-stale'}`} />
+                  {!s.connected ? 'Disconnected' : fresh ? 'Live' : 'No signal'}
+                </span>
               </div>
-            )}
+
+              <div className="sensor-readout mono">
+                <span className="big-watts">{liveW !== null ? liveW : '—'}</span>
+                <span className="watts-unit">W</span>
+                {liveDiffW !== null && (
+                  <span
+                    className={`diff-tag ${
+                      liveDiffPct !== null && Math.abs(liveDiffPct) > 3
+                        ? 'diff-high'
+                        : liveDiffPct !== null && Math.abs(liveDiffPct) > 1.5
+                        ? 'diff-med'
+                        : 'diff-ok'
+                    }`}
+                  >
+                    {liveDiffW >= 0 ? '+' : ''}
+                    {liveDiffW}W
+                    {liveDiffPct !== null
+                      ? ` (${liveDiffPct >= 0 ? '+' : ''}${liveDiffPct.toFixed(1)}%)`
+                      : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="sensor-meta mono">
+                <span>Cad: {fresh && s.reading.cadence !== null ? `${s.reading.cadence} rpm` : '—'}</span>
+                {s.reading.leftBalance !== null && (
+                  <span>
+                    L/R: {s.reading.leftBalance.toFixed(0)}/{(100 - s.reading.leftBalance).toFixed(0)}%
+                  </span>
+                )}
+                {s.batteryPct !== null && <span>Bat: {s.batteryPct}%</span>}
+              </div>
+
+              {runningBias && (
+                <div className="sensor-bias mono">
+                  Session bias:{' '}
+                  <strong>
+                    {runningBias.biasW >= 0 ? '+' : ''}
+                    {runningBias.biasW.toFixed(1)}W ({runningBias.biasPct >= 0 ? '+' : ''}
+                    {runningBias.biasPct.toFixed(2)}%)
+                  </strong>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {hrSensor && (
+          <div className="sensor-card">
+            <div className="sensor-card-top">
+              <strong>{hrSensor.name}</strong>
+              <span className="muted">HR</span>
+            </div>
+            <div className="sensor-readout mono">
+              <span className="big-watts">
+                {isFreshSensor(hrSensor) ? hrSensor.reading.heartRate ?? '—' : '—'}
+              </span>
+              <span className="watts-unit">bpm</span>
+            </div>
           </div>
         )}
-      </section>
+      </div>
 
-      {/* FTMS ERG Control (auto-shown when a smart trainer like Wahoo KICKR is connected) */}
+      {/* FTMS ERG Control */}
       {ergSensor && (
         <section className="card">
           <div className="section-header">
-            <h3>Smart Trainer ERG Control ({ergSensor.name})</h3>
+            <h3>ERG Control · {ergSensor.name}</h3>
             {ergStatus && <span className="selection-badge mono">{ergStatus}</span>}
           </div>
-          <div className="toolbar">
+          <div className="toolbar" style={{ padding: 0, background: 'transparent' }}>
             <div className="toolbar-group">
-              <span className="toolbar-label">Target W</span>
               {[120, 150, 200, 250, 300, 350].map((w) => (
                 <button
                   key={w}
@@ -676,7 +853,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
                   handleApplyErg(ergWatts - 10);
                 }}
               >
-                −10W
+                −10
               </button>
               <input
                 type="number"
@@ -691,7 +868,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
                   handleApplyErg(ergWatts + 10);
                 }}
               >
-                +10W
+                +10
               </button>
               <button
                 className="btn btn-sm"
@@ -705,7 +882,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
             </div>
 
             <div className="toolbar-group">
-              <span className="toolbar-label">Auto Step Test</span>
+              <span className="toolbar-label">Step test</span>
               {STEP_PRESETS.map((p, idx) => (
                 <button
                   key={p.name}
@@ -717,7 +894,7 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
               ))}
               {activePresetIdx !== null && (
                 <span className="selection-badge mono">
-                  Step {presetStepIdx + 1} · {formatDuration(presetStepRemaining)} left
+                  Step {presetStepIdx + 1} · {formatDuration(presetStepRemaining)}
                 </span>
               )}
             </div>
@@ -725,36 +902,14 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
         </section>
       )}
 
-      {/* Recording Controls & Live Rolling Sparkline */}
-      {powerSensors.length > 0 && (
-        <section className="card">
-          <div className="section-header">
-            <h3>
-              Recording{' '}
-              <span className="mono" style={{ marginLeft: 8 }}>
-                {formatDuration(elapsedSec)}
-              </span>
-            </h3>
-            <div className="inline-controls">
-              {!isRecording ? (
-                <button className="btn btn-primary" onClick={handleStartRecording}>
-                  Start 1Hz Recording
-                </button>
-              ) : (
-                <button className="btn btn-danger-ghost" onClick={() => setIsRecording(false)}>
-                  Pause
-                </button>
-              )}
-              {elapsedSec >= 5 && (
-                <button className="btn btn-primary" onClick={handleStopAndAnalyze}>
-                  Stop &amp; Open Full Analysis ({elapsedSec}s)
-                </button>
-              )}
-            </div>
-          </div>
-          <canvas ref={liveCanvasRef} className="live-canvas" />
-        </section>
-      )}
+      {/* Live Rolling Chart */}
+      <section className="card">
+        <div className="section-header">
+          <h3>Live Power (last 90s)</h3>
+          <span className="muted mono">{elapsedSec}s recorded</span>
+        </div>
+        <canvas ref={liveCanvasRef} className="live-canvas" />
+      </section>
     </div>
   );
 }
