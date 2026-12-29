@@ -1,0 +1,16 @@
+{
+  "name": "FIT Analyzer — Dual-Recording & BLE Power Meter Compare",
+  "short_name": "FIT Analyzer",
+  "description": "Free client-side cycling dual-recording analyzer. Compare FIT/TCX/GPX files or live-pair two BLE power meters with FTMS Slope/ERG control.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#18181b",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

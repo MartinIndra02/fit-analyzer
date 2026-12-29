@@ -1,7 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { ActivityFile, AlignmentMode, MetricKey, TrackSummaryStats } from './types';
 import { parseActivityFile, TRACK_COLORS } from './parsers/parseActivity';
-import { generateDemoActivities } from './parsers/demoData';
 import {
   alignActivities,
   buildDeltaSeries,
@@ -99,18 +98,6 @@ export function App() {
       }
     }
   }, [activities.length]);
-
-  const handleLoadDemo = () => {
-    setErrorMsg(null);
-    const demo = generateDemoActivities();
-    setActivities(demo);
-    setRefId(demo[0].id);
-    setAlignMode('timestamp');
-    setZoomRange(null);
-    setStatusMsg(
-      'Demo loaded: Magene PES (Ref) + Wahoo KICKR with a simulated +3s clock offset, −2.4% drivetrain loss, thermal drift, and 2 dropouts. Try "Auto-Align All"!'
-    );
-  };
 
   const handleClearAll = () => {
     setActivities([]);
@@ -341,7 +328,34 @@ export function App() {
     >
       <header className="topbar">
         <div className="topbar-left">
-          <h1>FIT Analyzer</h1>
+          <div className="brand">
+            <svg
+              className="brand-logo"
+              viewBox="0 0 32 32"
+              width="22"
+              height="22"
+              aria-hidden="true"
+            >
+              <rect width="32" height="32" rx="7" fill="#18181b" />
+              <path
+                d="M5 21 L10 15 L15 18 L21 9 L27 14"
+                fill="none"
+                stroke="#3b82f6"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M5 23 L10 17.5 L15 20 L21 12.5 L27 16.5"
+                fill="none"
+                stroke="#f97316"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <h1>FIT Analyzer</h1>
+          </div>
           <div className="nav-tabs">
             <button
               className={activeTab === 'analyze' ? 'active' : ''}
@@ -374,15 +388,6 @@ export function App() {
           />
           <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
             + Add FIT / TCX / GPX
-          </button>
-          <button
-            className="btn"
-            onClick={() => {
-              setActiveTab('analyze');
-              handleLoadDemo();
-            }}
-          >
-            Load Demo
           </button>
           {activities.length > 0 && activeTab === 'analyze' && (
             <>
@@ -444,9 +449,6 @@ export function App() {
               </button>
               <button className="btn" onClick={() => setActiveTab('live')}>
                 Live BLE test
-              </button>
-              <button className="btn" onClick={handleLoadDemo}>
-                Load sample
               </button>
             </div>
           </div>
