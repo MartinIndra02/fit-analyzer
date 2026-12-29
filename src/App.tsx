@@ -16,6 +16,7 @@ import {
 import { SyncedChart, type ChartSeriesSpec } from './components/SyncedChart';
 import { MmpSection } from './components/MmpSection';
 import { ScatterSection } from './components/ScatterSection';
+import { LiveTestPanel } from './components/LiveTestPanel';
 
 const SMOOTH_OPTIONS = [1, 3, 5, 10, 30];
 
@@ -30,6 +31,7 @@ function fmtSigned(v: number | null | undefined, digits = 1, suffix = ''): strin
 }
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<'analyze' | 'live'>('analyze');
   const [activities, setActivities] = useState<ActivityFile[]>([]);
   const [refId, setRefId] = useState<string>('');
   const [alignMode, setAlignMode] = useState<AlignmentMode>('timestamp');
@@ -115,6 +117,19 @@ export function App() {
     setZoomRange(null);
     setErrorMsg(null);
     setStatusMsg(null);
+  };
+
+  const handleFinishLiveRecording = (recorded: ActivityFile[]) => {
+    setActivities(recorded);
+    setRefId(recorded[0]?.id ?? '');
+    setAlignMode('timestamp');
+    setZoomRange(null);
+    setActiveTab('analyze');
+    setStatusMsg(
+      `Loaded live BLE dual-recording (${recorded.length} sensors, ${formatDuration(
+        recorded[0]?.durationSec ?? 0
+      )}). Zero clock offset — ready for full analysis.`
+    );
   };
 
   const updateActivity = (id: string, patch: Partial<ActivityFile>) => {
@@ -305,7 +320,20 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <h1>FIT Dual-Recording Analyzer</h1>
-          <span className="badge">100% Client-Side · 1s Raw Precision</span>
+          <div className="segmented nav-tabs">
+            <button
+              className={activeTab === 'analyze' ? 'active' : ''}
+              onClick={() => setActiveTab('analyze')}
+            >
+              Analyze Files
+            </button>
+            <button
+              className={activeTab === 'live' ? 'active' : ''}
+              onClick={() => setActiveTab('live')}
+            >
+              Live BLE Test
+            </button>
+          </div>
         </div>
         <div className="topbar-actions">
           <input
@@ -315,17 +343,26 @@ export function App() {
             multiple
             hidden
             onChange={(e) => {
-              if (e.target.files) handleFiles(e.target.files);
+              if (e.target.files) {
+                setActiveTab('analyze');
+                handleFiles(e.target.files);
+              }
               e.target.value = '';
             }}
           />
           <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
             + Add FIT / TCX / GPX
           </button>
-          <button className="btn" onClick={handleLoadDemo}>
+          <button
+            className="btn"
+            onClick={() => {
+              setActiveTab('analyze');
+              handleLoadDemo();
+            }}
+          >
             Load Demo
           </button>
-          {activities.length > 0 && (
+          {activities.length > 0 && activeTab === 'analyze' && (
             <>
               <button className="btn" onClick={handleExportCsv}>
                 Export CSV
@@ -362,7 +399,9 @@ export function App() {
         </div>
       )}
 
-      {activities.length === 0 ? (
+      {activeTab === 'live' ? (
+        <LiveTestPanel onFinishRecording={handleFinishLiveRecording} />
+      ) : activities.length === 0 ? (
         <main className="empty-state">
           <div
             className="dropzone"
@@ -379,8 +418,11 @@ export function App() {
               <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
                 Select Files
               </button>
+              <button className="btn" onClick={() => setActiveTab('live')}>
+                Live BLE Sensor Test
+              </button>
               <button className="btn" onClick={handleLoadDemo}>
-                Try Demo (Magene PES vs KICKR)
+                Try Demo
               </button>
             </div>
           </div>
