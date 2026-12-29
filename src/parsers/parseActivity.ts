@@ -193,7 +193,7 @@ function makeActivityFile(
 }
 
 function stripExt(fileName: string): string {
-  return fileName.replace(/\.(fit|tcx|gpx)$/i, '');
+  return fileName.replace(/\.(fit|tcx|gpx|csv)$/i, '');
 }
 
 export function parseFitBuffer(
@@ -518,6 +518,140 @@ export function parseGpxText(text: string, fileName: string, colorIndex: number)
   ];
 }
 
+export function parseCsvText(text: string, fileName: string, colorIndex: number): ActivityFile[] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) {
+    throw new Error(`CSV file "${fileName}" has no data rows.`);
+  }
+
+  const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
+  const tsIsoIdx = headers.findIndex((h) => /^timestamp_iso$/i.test(h));
+  const elapsedIdx = headers.findIndex((h) => /^(elapsed_sec|secs?|time|seconds?)$/i.test(h));
+
+  // Detect multi-track export format: <prefix>_power_w, <prefix>_hr_bpm, <prefix>_cad_rpm, <prefix>_speed_kmh
+  const multiTracks = new Map<
+    string,
+    { powerIdx: number; hrIdx: number; cadIdx: number; speedIdx: number }
+  >();
+  headers.forEach((h, idx) => {
+    const m = h.match(/^(.+)_(power_w|hr_bpm|cad_rpm|speed_kmh)$/i);
+    if (!m) return;
+    const prefix = m[1];
+    const kind = m[2].toLowerCase();
+    let entry = multiTracks.get(prefix);
+    if (!entry) {
+      entry = { powerIdx: -1, hrIdx: -1, cadIdx: -1, speedIdx: -1 };
+      multiTracks.set(prefix, entry);
+    }
+    if (kind === 'power_w') entry.powerIdx = idx;
+    else if (kind === 'hr_bpm') entry.hrIdx = idx;
+    else if (kind === 'cad_rpm') entry.cadIdx = idx;
+    else if (kind === 'speed_kmh') entry.speedIdx = idx;
+  });
+
+  const baseFallbackTs = Math.floor(Date.now() / 1000) - lines.length;
+  const parseRowTs = (cols: string[], rowIdx: number): number => {
+    if (tsIsoIdx >= 0 && cols[tsIsoIdx]) {
+      const ms = Date.parse(cols[tsIsoIdx]);
+      if (Number.isFinite(ms)) return Math.round(ms / 1000);
+    }
+    if (elapsedIdx >= 0 && cols[elapsedIdx]) {
+      const sec = toFiniteNumber(cols[elapsedIdx]);
+      if (sec !== null) return baseFallbackTs + Math.round(sec);
+    }
+    return baseFallbackTs + rowIdx;
+  };
+
+  if (multiTracks.size > 0) {
+    const results: ActivityFile[] = [];
+    let cIdx = colorIndex;
+    for (const [trackName, colsIdx] of multiTracks.entries()) {
+      const samples: SamplePoint[] = [];
+      let firstTs: number | null = null;
+      for (let r = 1; r < lines.length; r++) {
+        const cols = lines[r].split(',');
+        const ts = parseRowTs(cols, r - 1);
+        if (firstTs === null) firstTs = ts;
+        samples.push({
+          timestamp: ts,
+          elapsed: ts - firstTs,
+          power: colsIdx.powerIdx >= 0 ? toFiniteNumber(cols[colsIdx.powerIdx]) : null,
+          heartRate: colsIdx.hrIdx >= 0 ? toFiniteNumber(cols[colsIdx.hrIdx]) : null,
+          cadence: colsIdx.cadIdx >= 0 ? toFiniteNumber(cols[colsIdx.cadIdx]) : null,
+          speed: colsIdx.speedIdx >= 0 ? toFiniteNumber(cols[colsIdx.speedIdx]) : null,
+          altitude: null,
+          distance: null,
+          leftBalance: null,
+          temperature: null,
+        });
+      }
+      results.push(
+        makeActivityFile(
+          trackName.replace(/_/g, ' '),
+          fileName,
+          'demo',
+          TRACK_COLORS[cIdx % TRACK_COLORS.length],
+          samples,
+          'CSV',
+          [],
+          []
+        )
+      );
+      cIdx++;
+    }
+    return results;
+  }
+
+  // Fallback: generic single-track CSV
+  const powerIdx = headers.findIndex((h) => /^(power|watts|pwr)$/i.test(h));
+  const hrIdx = headers.findIndex((h) => /^(hr|heart_?rate|bpm)$/i.test(h));
+  const cadIdx = headers.findIndex((h) => /^(cad|cadence|rpm)$/i.test(h));
+  const spdIdx = headers.findIndex((h) => /^(speed|kmh|kph)$/i.test(h));
+  const altIdx = headers.findIndex((h) => /^(alt|altitude|ele|elevation)$/i.test(h));
+
+  if (powerIdx < 0 && hrIdx < 0 && cadIdx < 0) {
+    throw new Error(
+      `CSV "${fileName}" does not contain recognized power/HR/cadence columns.`
+    );
+  }
+
+  const samples: SamplePoint[] = [];
+  let firstTs: number | null = null;
+  for (let r = 1; r < lines.length; r++) {
+    const cols = lines[r].split(',');
+    const ts = parseRowTs(cols, r - 1);
+    if (firstTs === null) firstTs = ts;
+    samples.push({
+      timestamp: ts,
+      elapsed: ts - firstTs,
+      power: powerIdx >= 0 ? toFiniteNumber(cols[powerIdx]) : null,
+      heartRate: hrIdx >= 0 ? toFiniteNumber(cols[hrIdx]) : null,
+      cadence: cadIdx >= 0 ? toFiniteNumber(cols[cadIdx]) : null,
+      speed: spdIdx >= 0 ? toFiniteNumber(cols[spdIdx]) : null,
+      altitude: altIdx >= 0 ? toFiniteNumber(cols[altIdx]) : null,
+      distance: null,
+      leftBalance: null,
+      temperature: null,
+    });
+  }
+
+  return [
+    makeActivityFile(
+      stripExt(fileName),
+      fileName,
+      'demo',
+      TRACK_COLORS[colorIndex % TRACK_COLORS.length],
+      samples,
+      'CSV',
+      [],
+      []
+    ),
+  ];
+}
+
 export async function parseActivityFile(
   file: File,
   colorIndex: number
@@ -535,10 +669,14 @@ export async function parseActivityFile(
     const text = await file.text();
     return parseGpxText(text, file.name, colorIndex);
   }
+  if (lower.endsWith('.csv')) {
+    const text = await file.text();
+    return parseCsvText(text, file.name, colorIndex);
+  }
   // Fallback: inspect magic bytes for FIT
   const buf = await file.arrayBuffer();
   if (Decoder.isFIT(Stream.fromArrayBuffer(buf))) {
     return parseFitBuffer(buf, file.name, colorIndex);
   }
-  throw new Error(`Unsupported file format: "${file.name}". Supported: .fit, .tcx, .gpx`);
+  throw new Error(`Unsupported file format: "${file.name}". Supported: .fit, .tcx, .gpx, .csv`);
 }

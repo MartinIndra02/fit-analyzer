@@ -40,7 +40,7 @@ body {
 }
 
 .app-shell.dragging::after {
-  content: 'Drop .fit, .tcx, or .gpx files';
+  content: 'Drop .fit, .tcx, .gpx, or .csv files';
   position: fixed;
   inset: 16px;
   background: rgba(255, 255, 255, 0.92);

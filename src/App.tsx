@@ -375,7 +375,7 @@ export function App() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".fit,.tcx,.gpx"
+            accept=".fit,.tcx,.gpx,.csv"
             multiple
             hidden
             onChange={(e) => {
@@ -387,7 +387,7 @@ export function App() {
             }}
           />
           <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
-            + Add FIT / TCX / GPX
+            + Add FIT / TCX / GPX / CSV
           </button>
           {activities.length > 0 && activeTab === 'analyze' && (
             <>
@@ -439,7 +439,7 @@ export function App() {
             role="button"
             tabIndex={0}
           >
-            <div className="dropzone-title">Drop .fit, .tcx, or .gpx files here</div>
+            <div className="dropzone-title">Drop .fit, .tcx, .gpx, or .csv files here</div>
             <div className="dropzone-sub">
               Runs locally in your browser. Nothing is uploaded.
             </div>

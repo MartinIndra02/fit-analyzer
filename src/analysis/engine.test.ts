@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { parseFitBuffer } from '../parsers/parseActivity';
+import { parseCsvText, parseFitBuffer } from '../parsers/parseActivity';
 import { generateDemoActivities } from '../parsers/demoData';
 import {
   alignActivities,
@@ -77,5 +77,16 @@ describe('Analysis engine', () => {
     expect(activities[0].hasHr).toBe(true);
     expect(activities[0].hasCadence).toBe(true);
     expect(activities[0].creator).toContain('MyWhoosh');
+  });
+
+  it('re-imports multi-track exported CSV into separate tracks', () => {
+    const csvPath = 'D:\\Users\\marta\\Downloads\\aligned-dual-recording-00-00_04-14.csv';
+    const text = readFileSync(csvPath, 'utf-8');
+    const tracks = parseCsvText(text, 'aligned-dual-recording-00-00_04-14.csv', 0);
+    expect(tracks.length).toBe(2);
+    expect(tracks[0].name).toContain('PES-P515');
+    expect(tracks[1].name).toContain('KICKR CORE');
+    expect(tracks[0].rawRecordCount).toBe(255);
+    expect(tracks[1].rawRecordCount).toBe(255);
   });
 });
