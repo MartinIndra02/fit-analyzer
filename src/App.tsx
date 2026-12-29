@@ -328,34 +328,9 @@ export function App() {
     >
       <header className="topbar">
         <div className="topbar-left">
-          <div className="brand">
-            <svg
-              className="brand-logo"
-              viewBox="0 0 32 32"
-              width="22"
-              height="22"
-              aria-hidden="true"
-            >
-              <rect width="32" height="32" rx="7" fill="#18181b" />
-              <path
-                d="M5 21 L10 15 L15 18 L21 9 L27 14"
-                fill="none"
-                stroke="#3b82f6"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M5 23 L10 17.5 L15 20 L21 12.5 L27 16.5"
-                fill="none"
-                stroke="#f97316"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <h1>FIT Analyzer</h1>
-          </div>
+          <h1 className="wordmark">
+            fit<span className="wordmark-muted">/analyzer</span>
+          </h1>
           <div className="nav-tabs">
             <button
               className={activeTab === 'analyze' ? 'active' : ''}
