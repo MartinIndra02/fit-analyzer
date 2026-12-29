@@ -1,5 +1,6 @@
 import {
   computeCadenceFromCrank,
+  encodeFtmsSetSimGrade,
   encodeFtmsSetTargetPower,
   FTMS_REQUEST_CONTROL,
   parseCyclingPowerMeasurement,
@@ -40,6 +41,7 @@ export interface ConnectedBleSensor {
   reading: LiveSensorReading;
   disconnect: () => void;
   setErgWatts?: (watts: number) => Promise<void>;
+  setSimGrade?: (gradePct: number) => Promise<void>;
 }
 
 // Minimal Web Bluetooth type declarations for strict TS without extra @types package
@@ -165,9 +167,10 @@ export async function connectPowerSensor(
     // Battery service optional
   }
 
-  // Optional: detect FTMS Control Point for ERG target power (e.g. Wahoo KICKR)
+  // Optional: detect FTMS Control Point for Slope/Sim & ERG control (e.g. Wahoo KICKR)
   let supportsErg = false;
   let setErgWatts: ((watts: number) => Promise<void>) | undefined;
+  let setSimGrade: ((gradePct: number) => Promise<void>) | undefined;
   try {
     const ftmsSvc = await server.getPrimaryService(FITNESS_MACHINE_SERVICE);
     const ctrlChar = await ftmsSvc.getCharacteristic(FTMS_CONTROL_POINT);
@@ -182,13 +185,21 @@ export async function connectPowerSensor(
       }
     };
 
-    supportsErg = true;
-    setErgWatts = async (watts: number) => {
+    const ensureControl = async () => {
       if (!controlRequested) {
         await writeCmd(FTMS_REQUEST_CONTROL);
         controlRequested = true;
       }
+    };
+
+    supportsErg = true;
+    setErgWatts = async (watts: number) => {
+      await ensureControl();
       await writeCmd(encodeFtmsSetTargetPower(watts));
+    };
+    setSimGrade = async (gradePct: number) => {
+      await ensureControl();
+      await writeCmd(encodeFtmsSetSimGrade(gradePct));
     };
   } catch {
     // Sensor is a pure power meter (e.g. Magene PES), no FTMS control
@@ -212,6 +223,7 @@ export async function connectPowerSensor(
       if (server.connected) server.disconnect();
     },
     setErgWatts,
+    setSimGrade,
   };
 }
 

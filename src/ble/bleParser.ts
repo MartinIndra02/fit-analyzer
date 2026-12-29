@@ -135,4 +135,20 @@ export function encodeFtmsSetTargetPower(watts: number): Uint8Array {
   return new Uint8Array(buf);
 }
 
+/**
+ * Encodes FTMS Control Point (0x2AD9) Set Indoor Bike Simulation Parameters (Slope/Grade mode).
+ * OpCode 0x11 + windSpeed (sint16, 0.001 m/s) + grade (sint16, 0.01%) + crr (uint8, 0.0001) + cw (uint8, 0.01 kg/m).
+ */
+export function encodeFtmsSetSimGrade(gradePct: number): Uint8Array {
+  const clamped = Math.max(-10, Math.min(20, gradePct));
+  const buf = new ArrayBuffer(7);
+  const view = new DataView(buf);
+  view.setUint8(0, 0x11);
+  view.setInt16(1, 0, true); // wind speed 0 m/s
+  view.setInt16(3, Math.round(clamped * 100), true); // grade in 0.01%
+  view.setUint8(5, 40); // Crr = 0.0040
+  view.setUint8(6, 51); // Cw = 0.51 kg/m
+  return new Uint8Array(buf);
+}
+
 export const FTMS_REQUEST_CONTROL = new Uint8Array([0x00]);

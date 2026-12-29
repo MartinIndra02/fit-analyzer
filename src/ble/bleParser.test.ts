@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeCadenceFromCrank,
+  encodeFtmsSetSimGrade,
   encodeFtmsSetTargetPower,
   parseCyclingPowerMeasurement,
   parseHeartRateMeasurement,
@@ -47,5 +48,16 @@ describe('BLE GATT decoders', () => {
     const view = new DataView(cmd.buffer);
     expect(view.getUint8(0)).toBe(0x05);
     expect(view.getInt16(1, true)).toBe(250);
+  });
+
+  it('encodes FTMS Set Indoor Bike Simulation Grade (0x11)', () => {
+    const cmd = encodeFtmsSetSimGrade(3.5);
+    const view = new DataView(cmd.buffer);
+    expect(cmd.byteLength).toBe(7);
+    expect(view.getUint8(0)).toBe(0x11);
+    expect(view.getInt16(1, true)).toBe(0);
+    expect(view.getInt16(3, true)).toBe(350);
+    expect(view.getUint8(5)).toBe(40);
+    expect(view.getUint8(6)).toBe(51);
   });
 });

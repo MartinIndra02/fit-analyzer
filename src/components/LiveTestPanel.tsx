@@ -22,24 +22,49 @@ interface RecordedBuffer {
   heartRate: (number | null)[];
 }
 
-const STEP_PRESETS: { name: string; steps: { watts: number; sec: number }[] }[] = [
+interface TestStep {
+  mode: 'slope' | 'erg';
+  value: number; // % grade for slope, watts for erg
+  sec: number;
+  cue: string;
+}
+
+interface TestPreset {
+  name: string;
+  mode: 'slope' | 'erg';
+  steps: TestStep[];
+}
+
+const TEST_PRESETS: TestPreset[] = [
   {
-    name: '4-Step (150→300W · 4m)',
+    name: 'Validation (Slope · 5m)',
+    mode: 'slope',
     steps: [
-      { watts: 150, sec: 60 },
-      { watts: 200, sec: 60 },
-      { watts: 250, sec: 60 },
-      { watts: 300, sec: 60 },
+      { mode: 'slope', value: 1, sec: 60, cue: 'Easy spin' },
+      { mode: 'slope', value: 3, sec: 75, cue: 'Tempo — steady gear' },
+      { mode: 'slope', value: 6, sec: 75, cue: 'Threshold climb' },
+      { mode: 'slope', value: 2, sec: 30, cue: 'Hard surge / sprint' },
+      { mode: 'slope', value: 0, sec: 60, cue: 'Easy spin down' },
     ],
   },
   {
-    name: '5-Step (120→320W · 7.5m)',
+    name: '4-Step Climb (Slope · 4m)',
+    mode: 'slope',
     steps: [
-      { watts: 120, sec: 90 },
-      { watts: 170, sec: 90 },
-      { watts: 220, sec: 90 },
-      { watts: 270, sec: 90 },
-      { watts: 320, sec: 90 },
+      { mode: 'slope', value: 1, sec: 60, cue: '1% grade' },
+      { mode: 'slope', value: 3, sec: 60, cue: '3% grade' },
+      { mode: 'slope', value: 5, sec: 60, cue: '5% grade' },
+      { mode: 'slope', value: 7, sec: 60, cue: '7% grade' },
+    ],
+  },
+  {
+    name: '4-Step ERG (150→300W · 4m)',
+    mode: 'erg',
+    steps: [
+      { mode: 'erg', value: 150, sec: 60, cue: '150 W steady' },
+      { mode: 'erg', value: 200, sec: 60, cue: '200 W steady' },
+      { mode: 'erg', value: 250, sec: 60, cue: '250 W steady' },
+      { mode: 'erg', value: 300, sec: 60, cue: '300 W steady' },
     ],
   },
 ];
@@ -62,9 +87,11 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  // ERG control state
+  // Trainer control state (defaults to Slope % to avoid ERG smoothing distortion)
+  const [trainerMode, setTrainerMode] = useState<'slope' | 'erg'>('slope');
+  const [slopeGrade, setSlopeGrade] = useState<number>(2);
   const [ergWatts, setErgWatts] = useState<number>(150);
-  const [ergStatus, setErgStatus] = useState<string | null>(null);
+  const [trainerStatus, setTrainerStatus] = useState<string | null>(null);
   const [activePresetIdx, setActivePresetIdx] = useState<number | null>(null);
   const [presetStepIdx, setPresetStepIdx] = useState<number>(0);
   const [presetStepRemaining, setPresetStepRemaining] = useState<number>(0);
@@ -148,10 +175,10 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     return () => window.clearInterval(timer);
   }, [isRecording]);
 
-  // Automated ERG step test driver
+  // Automated structured test driver (supports both Slope and ERG presets)
   useEffect(() => {
-    if (activePresetIdx === null || !ergSensor?.setErgWatts) return;
-    const preset = STEP_PRESETS[activePresetIdx];
+    if (activePresetIdx === null || !ergSensor) return;
+    const preset = TEST_PRESETS[activePresetIdx];
     if (!preset) return;
 
     const timer = window.setInterval(() => {
@@ -160,15 +187,23 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
         const nextIdx = presetStepIdx + 1;
         if (nextIdx >= preset.steps.length) {
           setActivePresetIdx(null);
-          setErgStatus('Step test complete');
+          setTrainerStatus('Test finished');
           return 0;
         }
         setPresetStepIdx(nextIdx);
-        const nextW = preset.steps[nextIdx].watts;
-        setErgWatts(nextW);
-        ergSensor.setErgWatts?.(nextW).catch(() => {});
-        setErgStatus(`Step ${nextIdx + 1}/${preset.steps.length}: ${nextW} W`);
-        return preset.steps[nextIdx].sec;
+        const step = preset.steps[nextIdx];
+        if (step.mode === 'slope') {
+          setTrainerMode('slope');
+          setSlopeGrade(step.value);
+          ergSensor.setSimGrade?.(step.value).catch(() => {});
+          setTrainerStatus(`Step ${nextIdx + 1}/${preset.steps.length}: ${step.value}% · ${step.cue}`);
+        } else {
+          setTrainerMode('erg');
+          setErgWatts(step.value);
+          ergSensor.setErgWatts?.(step.value).catch(() => {});
+          setTrainerStatus(`Step ${nextIdx + 1}/${preset.steps.length}: ${step.value} W · ${step.cue}`);
+        }
+        return step.sec;
       });
     }, 1000);
 
@@ -339,13 +374,27 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     setSecondarySensor(p);
   };
 
+  const handleApplySlope = async (gradePct: number) => {
+    if (!ergSensor?.setSimGrade) return;
+    const clamped = Math.max(-5, Math.min(15, Math.round(gradePct * 10) / 10));
+    setTrainerMode('slope');
+    setSlopeGrade(clamped);
+    try {
+      await ergSensor.setSimGrade(clamped);
+      setTrainerStatus(`Slope ${clamped}%`);
+    } catch (err) {
+      setBleError(`Slope command failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleApplyErg = async (watts: number) => {
     if (!ergSensor?.setErgWatts) return;
     const clamped = Math.max(50, Math.min(1200, Math.round(watts)));
+    setTrainerMode('erg');
     setErgWatts(clamped);
     try {
       await ergSensor.setErgWatts(clamped);
-      setErgStatus(`ERG ${clamped} W`);
+      setTrainerStatus(`ERG ${clamped} W`);
     } catch (err) {
       setBleError(`ERG command failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -369,14 +418,20 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
   };
 
   const handleStartPreset = async (idx: number) => {
-    const preset = STEP_PRESETS[idx];
-    if (!preset || !ergSensor?.setErgWatts) return;
+    const preset = TEST_PRESETS[idx];
+    if (!preset || !ergSensor) return;
     if (!isRecording) handleStartRecording();
+    const first = preset.steps[0];
     setActivePresetIdx(idx);
     setPresetStepIdx(0);
-    setPresetStepRemaining(preset.steps[0].sec);
-    await handleApplyErg(preset.steps[0].watts);
-    setErgStatus(`Step 1/${preset.steps.length}: ${preset.steps[0].watts} W`);
+    setPresetStepRemaining(first.sec);
+    if (first.mode === 'slope') {
+      await handleApplySlope(first.value);
+      setTrainerStatus(`Step 1/${preset.steps.length}: ${first.value}% · ${first.cue}`);
+    } else {
+      await handleApplyErg(first.value);
+      setTrainerStatus(`Step 1/${preset.steps.length}: ${first.value} W · ${first.cue}`);
+    }
   };
 
   const handleStopAndAnalyze = () => {
@@ -825,65 +880,141 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
         )}
       </div>
 
-      {/* FTMS ERG Control */}
+      {/* FTMS Trainer Control (Slope default + optional ERG + guided tests) */}
       {ergSensor && (
         <section className="card">
           <div className="section-header">
-            <h3>ERG Control · {ergSensor.name}</h3>
-            {ergStatus && <span className="selection-badge mono">{ergStatus}</span>}
-          </div>
-          <div className="toolbar" style={{ padding: 0, background: 'transparent' }}>
-            <div className="toolbar-group">
-              {[120, 150, 200, 250, 300, 350].map((w) => (
+            <div className="inline-controls">
+              <h3>Trainer Control · {ergSensor.name}</h3>
+              <div className="segmented">
                 <button
-                  key={w}
-                  className={`btn btn-sm ${ergWatts === w ? 'btn-primary' : ''}`}
+                  className={trainerMode === 'slope' ? 'active' : ''}
                   onClick={() => {
                     setActivePresetIdx(null);
-                    handleApplyErg(w);
+                    handleApplySlope(slopeGrade);
                   }}
                 >
-                  {w}W
+                  Slope (%)
                 </button>
-              ))}
-              <button
-                className="btn-xs"
-                onClick={() => {
-                  setActivePresetIdx(null);
-                  handleApplyErg(ergWatts - 10);
-                }}
-              >
-                −10
-              </button>
-              <input
-                type="number"
-                className="offset-input mono"
-                value={ergWatts}
-                onChange={(e) => setErgWatts(Number(e.target.value) || 0)}
-              />
-              <button
-                className="btn-xs"
-                onClick={() => {
-                  setActivePresetIdx(null);
-                  handleApplyErg(ergWatts + 10);
-                }}
-              >
-                +10
-              </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  setActivePresetIdx(null);
-                  handleApplyErg(ergWatts);
-                }}
-              >
-                Set
-              </button>
+                <button
+                  className={trainerMode === 'erg' ? 'active' : ''}
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplyErg(ergWatts);
+                  }}
+                >
+                  ERG (W)
+                </button>
+              </div>
             </div>
+            {trainerStatus && <span className="selection-badge mono">{trainerStatus}</span>}
+          </div>
+
+          <div className="toolbar" style={{ padding: 0, background: 'transparent' }}>
+            {trainerMode === 'slope' ? (
+              <div className="toolbar-group">
+                <span className="toolbar-label">Grade</span>
+                {[0, 1, 2, 3, 5, 7].map((g) => (
+                  <button
+                    key={g}
+                    className={`btn btn-sm ${slopeGrade === g ? 'btn-primary' : ''}`}
+                    onClick={() => {
+                      setActivePresetIdx(null);
+                      handleApplySlope(g);
+                    }}
+                  >
+                    {g}%
+                  </button>
+                ))}
+                <button
+                  className="btn-xs"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplySlope(slopeGrade - 0.5);
+                  }}
+                >
+                  −0.5
+                </button>
+                <input
+                  type="number"
+                  step={0.5}
+                  className="offset-input mono"
+                  value={slopeGrade}
+                  onChange={(e) => setSlopeGrade(Number(e.target.value) || 0)}
+                />
+                <button
+                  className="btn-xs"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplySlope(slopeGrade + 0.5);
+                  }}
+                >
+                  +0.5
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplySlope(slopeGrade);
+                  }}
+                >
+                  Set
+                </button>
+              </div>
+            ) : (
+              <div className="toolbar-group">
+                <span className="toolbar-label">Target W</span>
+                {[120, 150, 200, 250, 300, 350].map((w) => (
+                  <button
+                    key={w}
+                    className={`btn btn-sm ${ergWatts === w ? 'btn-primary' : ''}`}
+                    onClick={() => {
+                      setActivePresetIdx(null);
+                      handleApplyErg(w);
+                    }}
+                  >
+                    {w}W
+                  </button>
+                ))}
+                <button
+                  className="btn-xs"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplyErg(ergWatts - 10);
+                  }}
+                >
+                  −10
+                </button>
+                <input
+                  type="number"
+                  className="offset-input mono"
+                  value={ergWatts}
+                  onChange={(e) => setErgWatts(Number(e.target.value) || 0)}
+                />
+                <button
+                  className="btn-xs"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplyErg(ergWatts + 10);
+                  }}
+                >
+                  +10
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setActivePresetIdx(null);
+                    handleApplyErg(ergWatts);
+                  }}
+                >
+                  Set
+                </button>
+              </div>
+            )}
 
             <div className="toolbar-group">
-              <span className="toolbar-label">Step test</span>
-              {STEP_PRESETS.map((p, idx) => (
+              <span className="toolbar-label">Tests</span>
+              {TEST_PRESETS.map((p, idx) => (
                 <button
                   key={p.name}
                   className={`btn btn-sm ${activePresetIdx === idx ? 'btn-primary' : ''}`}
@@ -893,9 +1024,21 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
                 </button>
               ))}
               {activePresetIdx !== null && (
-                <span className="selection-badge mono">
-                  Step {presetStepIdx + 1} · {formatDuration(presetStepRemaining)}
-                </span>
+                <>
+                  <span className="selection-badge mono">
+                    Step {presetStepIdx + 1}/{TEST_PRESETS[activePresetIdx].steps.length} ·{' '}
+                    {formatDuration(presetStepRemaining)}
+                  </span>
+                  <button
+                    className="btn btn-sm btn-danger-ghost"
+                    onClick={() => {
+                      setActivePresetIdx(null);
+                      setTrainerStatus('Test stopped');
+                    }}
+                  >
+                    Stop test
+                  </button>
+                </>
               )}
             </div>
           </div>
