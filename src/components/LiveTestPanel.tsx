@@ -80,12 +80,13 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     detail: string;
   } | null>(null);
 
-  // Explicit pairing slots
+  // Explicit pairing slots (2 main + optional extra power sources for 3+ way comparisons)
   const [primarySensor, setPrimarySensor] = useState<ConnectedBleSensor | null>(null);
   const [secondarySensor, setSecondarySensor] = useState<ConnectedBleSensor | null>(null);
+  const [extraSensors, setExtraSensors] = useState<ConnectedBleSensor[]>([]);
   const [hrSensor, setHrSensor] = useState<ConnectedBleSensor | null>(null);
 
-  const [connectingSlot, setConnectingSlot] = useState<'primary' | 'secondary' | 'hr' | null>(null);
+  const [connectingSlot, setConnectingSlot] = useState<'primary' | 'secondary' | 'extra' | 'hr' | null>(null);
   const [bleError, setBleError] = useState<string | null>(null);
 
   // Recording state
@@ -105,9 +106,15 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   const slotsRef = useRef<{
     primary: ConnectedBleSensor | null;
     secondary: ConnectedBleSensor | null;
+    extras: ConnectedBleSensor[];
     hr: ConnectedBleSensor | null;
-  }>({ primary: null, secondary: null, hr: null });
-  slotsRef.current = { primary: primarySensor, secondary: secondarySensor, hr: hrSensor };
+  }>({ primary: null, secondary: null, extras: [], hr: null });
+  slotsRef.current = {
+    primary: primarySensor,
+    secondary: secondarySensor,
+    extras: extraSensors,
+    hr: hrSensor,
+  };
 
   const bufferRef = useRef<RecordedBuffer>({
     timestamps: [],
@@ -119,9 +126,10 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const supported = isWebBluetoothSupported();
-  const pairedPowerSensors = [primarySensor, secondarySensor].filter(
-    (s): s is ConnectedBleSensor => s !== null
-  );
+  const pairedPowerSensors = [
+    ...[primarySensor, secondarySensor].filter((s): s is ConnectedBleSensor => s !== null),
+    ...extraSensors,
+  ];
   const ergSensor = pairedPowerSensors.find((s) => s.supportsErg && s.connected) ?? null;
 
   // Detect browser / platform Web Bluetooth quirks proactively
@@ -187,7 +195,12 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   // Disconnect on unmount
   useEffect(() => {
     return () => {
-      for (const s of [slotsRef.current.primary, slotsRef.current.secondary, slotsRef.current.hr]) {
+      for (const s of [
+        slotsRef.current.primary,
+        slotsRef.current.secondary,
+        ...slotsRef.current.extras,
+        slotsRef.current.hr,
+      ]) {
         try {
           s?.disconnect();
         } catch {
@@ -217,11 +230,11 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
       }
 
       buf.timestamps.push(tsSec);
-      const { primary, secondary, hr } = slotsRef.current;
+      const { primary, secondary, extras, hr } = slotsRef.current;
       const hrFresh = hr && hr.connected && nowMs - hr.reading.lastPacketMs <= STALE_MS;
       buf.heartRate.push(hrFresh ? hr.reading.heartRate : null);
 
-      for (const s of [primary, secondary]) {
+      for (const s of [primary, secondary, ...extras]) {
         if (!s) continue;
         if (!buf.power[s.id]) {
           const padLen = buf.timestamps.length - 1;
@@ -356,7 +369,7 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
   }, [stage, elapsedSec, pairedPowerSensors, primarySensor]);
 
   const updateSlotReading = (
-    slot: 'primary' | 'secondary' | 'hr',
+    slot: 'primary' | 'secondary' | 'extra' | 'hr',
     sensorId: string,
     reading: LiveSensorReading
   ) => {
@@ -364,18 +377,29 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
       prev && prev.id === sensorId ? { ...prev, reading, connected: true } : prev;
     if (slot === 'primary') setPrimarySensor(updater);
     else if (slot === 'secondary') setSecondarySensor(updater);
-    else setHrSensor(updater);
+    else if (slot === 'extra') {
+      setExtraSensors((prev) =>
+        prev.map((s) => (s.id === sensorId ? { ...s, reading, connected: true } : s))
+      );
+    } else setHrSensor(updater);
   };
 
-  const markSlotDisconnected = (slot: 'primary' | 'secondary' | 'hr', sensorId: string) => {
+  const markSlotDisconnected = (
+    slot: 'primary' | 'secondary' | 'extra' | 'hr',
+    sensorId: string
+  ) => {
     const updater = (prev: ConnectedBleSensor | null) =>
       prev && prev.id === sensorId ? { ...prev, connected: false } : prev;
     if (slot === 'primary') setPrimarySensor(updater);
     else if (slot === 'secondary') setSecondarySensor(updater);
-    else setHrSensor(updater);
+    else if (slot === 'extra') {
+      setExtraSensors((prev) =>
+        prev.map((s) => (s.id === sensorId ? { ...s, connected: false } : s))
+      );
+    } else setHrSensor(updater);
   };
 
-  const handlePairSlot = async (slot: 'primary' | 'secondary' | 'hr') => {
+  const handlePairSlot = async (slot: 'primary' | 'secondary' | 'extra' | 'hr') => {
     setBleError(null);
     setConnectingSlot(slot);
     try {
@@ -387,10 +411,15 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
         );
         setHrSensor(sensor);
       } else {
-        const color = slot === 'primary' ? TRACK_COLORS[0] : TRACK_COLORS[1];
-        const other = slot === 'primary' ? secondarySensor : primarySensor;
-        const existing = slot === 'primary' ? primarySensor : secondarySensor;
-        existing?.disconnect();
+        const color =
+          slot === 'primary'
+            ? TRACK_COLORS[0]
+            : slot === 'secondary'
+            ? TRACK_COLORS[1]
+            : TRACK_COLORS[(2 + extraSensors.length) % TRACK_COLORS.length];
+
+        if (slot === 'primary') primarySensor?.disconnect();
+        if (slot === 'secondary') secondarySensor?.disconnect();
 
         const sensor = await connectPowerSensor(
           color,
@@ -398,16 +427,20 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
           (id) => markSlotDisconnected(slot, id)
         );
 
-        if (other && other.deviceId === sensor.deviceId && other.connected) {
+        const existingIds = new Set(
+          pairedPowerSensors
+            .filter((s) => s.connected && (slot === 'extra' || (slot === 'primary' ? s.id !== primarySensor?.id : s.id !== secondarySensor?.id)))
+            .map((s) => s.deviceId)
+        );
+        if (existingIds.has(sensor.deviceId)) {
           sensor.disconnect();
-          setBleError(
-            `"${sensor.name}" is already paired in the other slot. Choose a different power source.`
-          );
+          setBleError(`"${sensor.name}" is already paired. Choose a different power source.`);
           return;
         }
 
         if (slot === 'primary') setPrimarySensor(sensor);
-        else setSecondarySensor(sensor);
+        else if (slot === 'secondary') setSecondarySensor(sensor);
+        else setExtraSensors((prev) => [...prev, sensor]);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -417,6 +450,12 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
     } finally {
       setConnectingSlot(null);
     }
+  };
+
+  const handleUnpairExtra = (id: string) => {
+    const target = extraSensors.find((s) => s.id === id);
+    target?.disconnect();
+    setExtraSensors((prev) => prev.filter((s) => s.id !== id));
   };
 
   const handleUnpairSlot = (slot: 'primary' | 'secondary' | 'hr') => {
@@ -774,6 +813,49 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
             )}
           </div>
 
+          {/* Optional Extra Power Sources (3rd, 4th…) */}
+          <div className={`pair-hr-row ${extraSensors.length > 0 ? 'pair-slot-connected' : ''}`}>
+            <div className="inline-controls">
+              <strong>Additional Power Sources</strong>
+              <span className="muted">(optional · e.g. 3-way pedals + crank + trainer)</span>
+            </div>
+            <button
+              className="btn btn-sm"
+              disabled={!supported || connectingSlot !== null}
+              onClick={() => handlePairSlot('extra')}
+            >
+              {connectingSlot === 'extra' ? 'Searching…' : '+ Add power source'}
+            </button>
+          </div>
+
+          {extraSensors.map((s) => {
+            const fresh = isFreshSensor(s);
+            return (
+              <div
+                key={s.id}
+                className={`pair-hr-row ${s.connected ? 'pair-slot-connected' : ''}`}
+              >
+                <div className="inline-controls">
+                  <span className="dot" style={{ background: s.color }} />
+                  <strong>{s.name}</strong>
+                  <span className="mono">
+                    {fresh && s.reading.power !== null ? `${s.reading.power} W` : '— W'}
+                  </span>
+                  {fresh && s.reading.cadence !== null && (
+                    <span className="muted mono">{s.reading.cadence} rpm</span>
+                  )}
+                  {s.supportsErg && <span className="pill-ref">FTMS</span>}
+                </div>
+                <button
+                  className="btn btn-sm btn-danger-ghost"
+                  onClick={() => handleUnpairExtra(s.id)}
+                >
+                  Unpair
+                </button>
+              </div>
+            );
+          })}
+
           {/* Optional HR Slot */}
           <div className={`pair-hr-row ${hrSensor?.connected ? 'pair-slot-connected' : ''}`}>
             <div className="inline-controls">
@@ -813,9 +895,9 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
 
           <div className="pairing-footer">
             <span className="muted">
-              {pairedCount === 0 && 'Pair at least 1 power source (2 for dual comparison).'}
-              {pairedCount === 1 && '1 of 2 power sources paired — you can pair the second one or continue.'}
-              {pairedCount === 2 && 'Both power sources paired and ready.'}
+              {pairedCount === 0 && 'Pair at least 1 power source (2+ for comparison).'}
+              {pairedCount === 1 && '1 power source paired — pair another for comparison, or continue.'}
+              {pairedCount >= 2 && `${pairedCount} power sources paired and ready.`}
             </span>
             <button
               className="btn btn-primary"
