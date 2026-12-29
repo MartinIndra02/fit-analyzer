@@ -85,19 +85,42 @@ export function App() {
     }
 
     if (parsed.length > 0) {
-      setActivities((prev) => {
-        const next = [...prev, ...parsed];
-        if (!prev.length && next.length > 0) {
-          setRefId(next[0].id);
+      const refTrack =
+        activities.find((a) => a.id === refId) ?? activities[0] ?? parsed[0];
+      if (activities.length === 0 && parsed.length > 0) {
+        setRefId(parsed[0].id);
+      }
+
+      const notes: string[] = [];
+      const alignedParsed = parsed.map((track) => {
+        if (!refTrack || track.id === refTrack.id) return track;
+        const span =
+          Math.max(refTrack.endTime, track.endTime) -
+          Math.min(refTrack.startTime, track.startTime);
+        const mode: AlignmentMode =
+          alignMode === 'timestamp' && span <= 86400 ? 'timestamp' : 'elapsed';
+        const res = findOptimalOffset(refTrack, track, mode, 120);
+        if (res.offsetSec !== 0 && res.overlap >= 30 && res.correlation >= 0.75) {
+          notes.push(
+            `${track.name}: ${res.offsetSec >= 0 ? '+' : ''}${res.offsetSec}s (r=${res.correlation.toFixed(
+              3
+            )})`
+          );
+          return { ...track, offsetSec: res.offsetSec };
         }
-        return next;
+        return track;
       });
+
+      setActivities((prev) => [...prev, ...alignedParsed]);
+      if (notes.length > 0) {
+        setStatusMsg(`Auto-aligned on upload: ${notes.join(' · ')}`);
+      }
       setZoomRange(null);
       if (parsed.some((p) => p.hasBalance)) {
         setChartsVisible((c) => ({ ...c, leftBalance: true }));
       }
     }
-  }, [activities.length]);
+  }, [activities, alignMode, refId]);
 
   const handleClearAll = () => {
     setActivities([]);
