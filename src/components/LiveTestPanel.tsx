@@ -530,6 +530,8 @@ export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPa
           format: 'demo',
           color: s.color,
           offsetSec: 0,
+          scalePct: 100,
+          powerOffsetW: 0,
           visible: true,
           startTime,
           endTime,

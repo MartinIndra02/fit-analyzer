@@ -2,6 +2,7 @@ import type {
   ActivityFile,
   AlignedSeries,
   AlignmentMode,
+  CadenceBucketStat,
   MetricKey,
   MmpRow,
   PowerBucketStat,
@@ -41,6 +42,14 @@ export const POWER_BUCKETS: { label: string; minW: number; maxW: number }[] = [
   { label: '250–325 W', minW: 250, maxW: 325 },
   { label: '325–450 W', minW: 325, maxW: 450 },
   { label: '450+ W', minW: 450, maxW: Infinity },
+];
+
+export const CADENCE_BUCKETS: { label: string; minRpm: number; maxRpm: number }[] = [
+  { label: '< 70 rpm', minRpm: 1, maxRpm: 70 },
+  { label: '70–85 rpm', minRpm: 70, maxRpm: 85 },
+  { label: '85–95 rpm', minRpm: 85, maxRpm: 95 },
+  { label: '95–110 rpm', minRpm: 95, maxRpm: 110 },
+  { label: '110+ rpm', minRpm: 110, maxRpm: Infinity },
 ];
 
 export interface AlignmentResult {
@@ -116,13 +125,20 @@ export function alignActivities(
         : Math.round(act.offsetSec - origin);
 
     const metricMap = {} as Record<MetricKey, (number | null)[]>;
+    const hasCalib = act.scalePct !== 100 || act.powerOffsetW !== 0;
+    const scaleFactor = act.scalePct / 100;
     for (const m of ALL_METRICS) {
       const arr = new Array<number | null>(totalLen).fill(null);
       const src = act.grid[m];
       for (let j = 0; j < src.length; j++) {
         const dstIdx = startIdx + j;
         if (dstIdx >= 0 && dstIdx < totalLen) {
-          arr[dstIdx] = src[j];
+          const val = src[j];
+          if (m === 'power' && hasCalib && val !== null) {
+            arr[dstIdx] = val === 0 ? 0 : Math.max(0, val * scaleFactor + act.powerOffsetW);
+          } else {
+            arr[dstIdx] = val;
+          }
         }
       }
       metricMap[m] = arr;
@@ -417,6 +433,8 @@ export function computeTrackStats(
   let slope: number | null = null;
   let intercept: number | null = null;
   let driftWPerHour: number | null = null;
+  let within2Pct: number | null = null;
+  let within5Pct: number | null = null;
 
   if (ref && activityId !== refId) {
     const refP = ref.power;
@@ -426,6 +444,9 @@ export function computeTrackStats(
     let sumSqDiff = 0;
     let sumRef = 0;
     let sumTrk = 0;
+    let tolTotal = 0;
+    let tol2 = 0;
+    let tol5 = 0;
 
     // For regression & correlation (exclude dual-zero coasting so 0,0 doesn't distort slope/intercept)
     let regN = 0;
@@ -471,6 +492,11 @@ export function computeTrackStats(
         driftSumD += d;
         driftSumTT += tRel * tRel;
         driftSumTD += tRel * d;
+
+        tolTotal++;
+        const absPct = Math.abs(d) / x;
+        if (absPct <= 0.02) tol2++;
+        if (absPct <= 0.05) tol5++;
       }
     }
 
@@ -510,6 +536,11 @@ export function computeTrackStats(
         driftWPerHour = slopePerSec * 3600;
       }
     }
+
+    if (tolTotal > 0) {
+      within2Pct = (tol2 / tolTotal) * 100;
+      within5Pct = (tol5 / tolTotal) * 100;
+    }
   }
 
   return {
@@ -541,6 +572,8 @@ export function computeTrackStats(
     slope,
     intercept,
     driftWPerHour,
+    within2Pct,
+    within5Pct,
   };
 }
 
@@ -578,6 +611,52 @@ export function computePowerBuckets(
       label: b.label,
       minW: b.minW,
       maxW: b.maxW,
+      count,
+      refAvgW,
+      trackAvgW,
+      biasW,
+      biasPct,
+    };
+  });
+}
+
+export function computeCadenceBuckets(
+  refCadence: (number | null)[],
+  refPower: (number | null)[],
+  trackPower: (number | null)[],
+  startIdx: number,
+  endIdx: number,
+  minPowerW = 50
+): CadenceBucketStat[] {
+  const s = Math.max(0, startIdx);
+  const e = Math.min(refPower.length - 1, endIdx);
+
+  return CADENCE_BUCKETS.map((b) => {
+    let count = 0;
+    let sumRef = 0;
+    let sumTrk = 0;
+    for (let i = s; i <= e; i++) {
+      const cad = refCadence[i];
+      const r = refPower[i];
+      const t = trackPower[i];
+      if (cad === null || r === null || t === null || r < minPowerW) continue;
+      if (cad >= b.minRpm && cad < b.maxRpm) {
+        count++;
+        sumRef += r;
+        sumTrk += t;
+      }
+    }
+    const refAvgW = count > 0 ? sumRef / count : null;
+    const trackAvgW = count > 0 ? sumTrk / count : null;
+    const biasW = refAvgW !== null && trackAvgW !== null ? trackAvgW - refAvgW : null;
+    const biasPct =
+      refAvgW !== null && trackAvgW !== null && refAvgW > 0
+        ? ((trackAvgW - refAvgW) / refAvgW) * 100
+        : null;
+    return {
+      label: b.label,
+      minRpm: b.minRpm,
+      maxRpm: b.maxRpm,
       count,
       refAvgW,
       trackAvgW,

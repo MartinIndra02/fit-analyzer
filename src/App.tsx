@@ -5,6 +5,7 @@ import { generateDemoActivities } from './parsers/demoData';
 import {
   alignActivities,
   buildDeltaSeries,
+  computeCadenceBuckets,
   computeMmpTable,
   computePowerBuckets,
   computeTrackStats,
@@ -250,7 +251,7 @@ export function App() {
     return m;
   }, [statsList]);
 
-  // Power buckets per non-ref track
+  // Power & cadence buckets per non-ref track
   const bucketTables = useMemo(() => {
     const refP = aligned.tracks[activeRefId]?.power;
     if (!refP || totalLen === 0) return [];
@@ -261,6 +262,27 @@ export function App() {
         buckets: computePowerBuckets(refP, aligned.tracks[a.id]?.power ?? [], startIdx, endIdx),
       }));
   }, [aligned, activeRefId, visibleActivities, startIdx, endIdx, totalLen]);
+
+  const cadenceBucketTables = useMemo(() => {
+    const refP = aligned.tracks[activeRefId]?.power;
+    const refC = aligned.tracks[activeRefId]?.cadence;
+    if (!refP || !refC || totalLen === 0) return [];
+    const hasAnyCad = refC.some((v) => v !== null && v > 0);
+    if (!hasAnyCad) return [];
+    return visibleActivities
+      .filter((a) => a.id !== activeRefId && a.hasPower)
+      .map((a) => ({
+        activity: a,
+        buckets: computeCadenceBuckets(
+          refC,
+          refP,
+          aligned.tracks[a.id]?.power ?? [],
+          startIdx,
+          endIdx,
+          minPctPower
+        ),
+      }));
+  }, [aligned, activeRefId, visibleActivities, startIdx, endIdx, minPctPower, totalLen]);
 
   // MMP table
   const mmpRows = useMemo(() => {
@@ -469,6 +491,14 @@ export function App() {
                   <span className="summary-label">Drift</span>
                   <span className="summary-val">{fmtSigned(cmp.driftWPerHour, 1, ' W/h')}</span>
                 </div>
+                {cmp.within2Pct != null && cmp.within5Pct != null && (
+                  <div className="summary-item">
+                    <span className="summary-label">Within ±2% / ±5%</span>
+                    <span className="summary-val">
+                      {cmp.within2Pct.toFixed(0)}% / {cmp.within5Pct.toFixed(0)}%
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -496,6 +526,9 @@ export function App() {
                     <th className="num">Duration</th>
                     <th className="num">Records</th>
                     <th className="num">Time Offset (s)</th>
+                    <th className="num" title="What-if scaling &amp; zero-offset simulation (e.g. +2.5% drivetrain loss)">
+                      Scale % / Offset W
+                    </th>
                     <th style={{ width: 120 }}>Align</th>
                     <th style={{ width: 32 }}></th>
                   </tr>
@@ -577,6 +610,49 @@ export function App() {
                           >
                             +10
                           </button>
+                        </div>
+                      </td>
+                      <td className="num">
+                        <div className="offset-controls">
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={50}
+                            max={150}
+                            className="offset-input mono"
+                            style={{ width: 58 }}
+                            value={a.scalePct}
+                            title="Scale factor in % (100 = raw, 102.5 = +2.5%)"
+                            onChange={(e) =>
+                              updateActivity(a.id, {
+                                scalePct: Math.max(50, Math.min(150, Number(e.target.value) || 100)),
+                              })
+                            }
+                          />
+                          <span className="muted">%</span>
+                          <input
+                            type="number"
+                            step={1}
+                            className="offset-input mono"
+                            style={{ width: 48 }}
+                            value={a.powerOffsetW}
+                            title="Constant power offset in Watts (0 = raw)"
+                            onChange={(e) =>
+                              updateActivity(a.id, {
+                                powerOffsetW: Math.round(Number(e.target.value) || 0),
+                              })
+                            }
+                          />
+                          <span className="muted">W</span>
+                          {(a.scalePct !== 100 || a.powerOffsetW !== 0) && (
+                            <button
+                              className="btn-xs"
+                              title="Reset to raw (100%, 0W)"
+                              onClick={() => updateActivity(a.id, { scalePct: 100, powerOffsetW: 0 })}
+                            >
+                              ↺
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td>
@@ -861,6 +937,9 @@ export function App() {
                     <th className="num">R²</th>
                     <th className="num">Linear Fit (a·x + b)</th>
                     <th className="num">Drift</th>
+                    <th className="num" title="% of active seconds (≥50W) within ±2% and ±5% of reference">
+                      ±2% / ±5%
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -925,6 +1004,11 @@ export function App() {
                         <td className="num mono">
                           {isRef ? '—' : fmtSigned(st.driftWPerHour, 1, ' W/h')}
                         </td>
+                        <td className="num mono">
+                          {isRef || st.within2Pct == null || st.within5Pct == null
+                            ? '—'
+                            : `${st.within2Pct.toFixed(0)}% / ${st.within5Pct.toFixed(0)}%`}
+                        </td>
                       </tr>
                     );
                   })}
@@ -933,62 +1017,127 @@ export function App() {
             </div>
           </section>
 
-          {/* Power Band / Bucket Breakdown */}
-          {bucketTables.length > 0 && (
-            <section className="card">
-              <div className="section-header">
-                <h3>Accuracy by Power Band (grouped by Reference Power)</h3>
-              </div>
-              <div className="buckets-grid">
-                {bucketTables.map(({ activity, buckets }) => (
-                  <div key={activity.id} className="table-wrap">
-                    <div className="subtable-title">
-                      <span className="dot" style={{ background: activity.color }} />
-                      {activity.name} vs Reference
-                    </div>
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Power Band</th>
-                          <th className="num">Seconds</th>
-                          <th className="num">Ref Avg</th>
-                          <th className="num">Track Avg</th>
-                          <th className="num">Bias (W)</th>
-                          <th className="num">Bias (%)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {buckets.map((b) => (
-                          <tr key={b.label} className={b.count === 0 ? 'row-dim' : ''}>
-                            <td className="mono">{b.label}</td>
-                            <td className="num mono">{b.count}</td>
-                            <td className="num mono">{fmt(b.refAvgW, 1, ' W')}</td>
-                            <td className="num mono">{fmt(b.trackAvgW, 1, ' W')}</td>
-                            <td className="num mono">{fmtSigned(b.biasW, 1, ' W')}</td>
-                            <td className="num mono">
-                              {b.biasPct !== null ? (
-                                <span
-                                  className={`diff-tag ${
-                                    Math.abs(b.biasPct) > 3
-                                      ? 'diff-high'
-                                      : Math.abs(b.biasPct) > 1.5
-                                      ? 'diff-med'
-                                      : 'diff-ok'
-                                  }`}
-                                >
-                                  {fmtSigned(b.biasPct, 2, '%')}
-                                </span>
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+          {/* Power Band & Cadence Band Breakdown */}
+          {(bucketTables.length > 0 || cadenceBucketTables.length > 0) && (
+            <section className="two-col">
+              {bucketTables.length > 0 && (
+                <div className="card">
+                  <div className="section-header">
+                    <h3>Accuracy by Power Band</h3>
                   </div>
-                ))}
-              </div>
+                  <div className="buckets-grid">
+                    {bucketTables.map(({ activity, buckets }) => (
+                      <div key={activity.id} className="table-wrap">
+                        <div className="subtable-title">
+                          <span className="dot" style={{ background: activity.color }} />
+                          {activity.name} vs Reference
+                        </div>
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Power Band</th>
+                              <th className="num">Seconds</th>
+                              <th className="num">Ref Avg</th>
+                              <th className="num">Track Avg</th>
+                              <th className="num">Bias (W)</th>
+                              <th className="num">Bias (%)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {buckets.map((b) => (
+                              <tr key={b.label} className={b.count === 0 ? 'row-dim' : ''}>
+                                <td className="mono">{b.label}</td>
+                                <td className="num mono">{b.count}</td>
+                                <td className="num mono">{fmt(b.refAvgW, 1, ' W')}</td>
+                                <td className="num mono">{fmt(b.trackAvgW, 1, ' W')}</td>
+                                <td className="num mono">{fmtSigned(b.biasW, 1, ' W')}</td>
+                                <td className="num mono">
+                                  {b.biasPct !== null ? (
+                                    <span
+                                      className={`diff-tag ${
+                                        Math.abs(b.biasPct) > 3
+                                          ? 'diff-high'
+                                          : Math.abs(b.biasPct) > 1.5
+                                          ? 'diff-med'
+                                          : 'diff-ok'
+                                      }`}
+                                    >
+                                      {fmtSigned(b.biasPct, 2, '%')}
+                                    </span>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {cadenceBucketTables.length > 0 && (
+                <div className="card">
+                  <div className="section-header">
+                    <h3>
+                      Accuracy by Cadence Band{' '}
+                      <span className="muted">(active ≥ {minPctPower}W)</span>
+                    </h3>
+                  </div>
+                  <div className="buckets-grid">
+                    {cadenceBucketTables.map(({ activity, buckets }) => (
+                      <div key={activity.id} className="table-wrap">
+                        <div className="subtable-title">
+                          <span className="dot" style={{ background: activity.color }} />
+                          {activity.name} vs Reference
+                        </div>
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Cadence Band</th>
+                              <th className="num">Seconds</th>
+                              <th className="num">Ref Avg</th>
+                              <th className="num">Track Avg</th>
+                              <th className="num">Bias (W)</th>
+                              <th className="num">Bias (%)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {buckets.map((b) => (
+                              <tr key={b.label} className={b.count === 0 ? 'row-dim' : ''}>
+                                <td className="mono">{b.label}</td>
+                                <td className="num mono">{b.count}</td>
+                                <td className="num mono">{fmt(b.refAvgW, 1, ' W')}</td>
+                                <td className="num mono">{fmt(b.trackAvgW, 1, ' W')}</td>
+                                <td className="num mono">{fmtSigned(b.biasW, 1, ' W')}</td>
+                                <td className="num mono">
+                                  {b.biasPct !== null ? (
+                                    <span
+                                      className={`diff-tag ${
+                                        Math.abs(b.biasPct) > 3
+                                          ? 'diff-high'
+                                          : Math.abs(b.biasPct) > 1.5
+                                          ? 'diff-med'
+                                          : 'diff-ok'
+                                      }`}
+                                    >
+                                      {fmtSigned(b.biasPct, 2, '%')}
+                                    </span>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
           )}
 

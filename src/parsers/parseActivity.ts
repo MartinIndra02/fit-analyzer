@@ -171,6 +171,8 @@ function makeActivityFile(
     format,
     color,
     offsetSec: 0,
+    scalePct: 100,
+    powerOffsetW: 0,
     visible: true,
     startTime: built.startTime,
     endTime: built.endTime,

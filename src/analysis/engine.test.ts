@@ -4,6 +4,7 @@ import { parseFitBuffer } from '../parsers/parseActivity';
 import { generateDemoActivities } from '../parsers/demoData';
 import {
   alignActivities,
+  computeCadenceBuckets,
   computeMmpTable,
   computeNormalizedPower,
   computeTrackStats,
@@ -36,6 +37,23 @@ describe('Analysis engine', () => {
     const mmp = computeMmpTable(series, [crank.id, trainer.id], 0, series.x.length - 1);
     const mmp5s = mmp.find((r) => r.durationSec === 5);
     expect(mmp5s?.values[crank.id]).toBeGreaterThan(500);
+
+    // Tolerance bands & cadence buckets
+    expect(stats.within5Pct).toBeGreaterThan(80);
+    const cadBuckets = computeCadenceBuckets(
+      series.tracks[crank.id].cadence,
+      series.tracks[crank.id].power,
+      series.tracks[trainer.id].power,
+      0,
+      series.x.length - 1
+    );
+    expect(cadBuckets.some((b) => b.count > 100)).toBe(true);
+
+    // What-if scaling (+2.4% drivetrain compensation) brings mean bias close to 0
+    trainer.scalePct = 102.4;
+    const { series: scaled } = alignActivities([crank, trainer], 'timestamp');
+    const scaledStats = computeTrackStats(scaled, crank.id, trainer.id, 0, scaled.x.length - 1);
+    expect(Math.abs(scaledStats.meanBiasPct!)).toBeLessThan(Math.abs(stats.meanBiasPct!));
   });
 
   it('preserves nulls during centered smoothing and computes exact constant NP', () => {

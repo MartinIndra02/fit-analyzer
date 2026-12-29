@@ -41,6 +41,10 @@ export interface ActivityFile {
   color: string;
   /** Manual/auto time offset in seconds applied to this track relative to timeline */
   offsetSec: number;
+  /** Optional what-if power scale in percent (default 100) */
+  scalePct: number;
+  /** Optional what-if constant power offset in watts (default 0) */
+  powerOffsetW: number;
   visible: boolean;
   startTime: number;
   endTime: number;
@@ -112,12 +116,25 @@ export interface TrackSummaryStats {
   slope: number | null;
   intercept: number | null;
   driftWPerHour: number | null;
+  within2Pct: number | null;
+  within5Pct: number | null;
 }
 
 export interface PowerBucketStat {
   label: string;
   minW: number;
   maxW: number;
+  count: number;
+  refAvgW: number | null;
+  trackAvgW: number | null;
+  biasW: number | null;
+  biasPct: number | null;
+}
+
+export interface CadenceBucketStat {
+  label: string;
+  minRpm: number;
+  maxRpm: number;
   count: number;
   refAvgW: number | null;
   trackAvgW: number | null;

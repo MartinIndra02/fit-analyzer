@@ -142,6 +142,8 @@ export function generateDemoActivities(): ActivityFile[] {
       format: 'demo',
       color,
       offsetSec: 0,
+      scalePct: 100,
+      powerOffsetW: 0,
       visible: true,
       startTime,
       endTime,
