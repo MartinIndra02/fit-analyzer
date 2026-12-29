@@ -108,15 +108,31 @@ export function App() {
   };
 
   const handleFinishLiveRecording = (recorded: ActivityFile[]) => {
-    setActivities(recorded);
-    setRefId(recorded[0]?.id ?? '');
+    const ref = recorded[0];
+    const alignNotes: string[] = [];
+    const alignedTracks = recorded.map((track, idx) => {
+      if (idx === 0 || !ref) return track;
+      const res = findOptimalOffset(ref, track, 'timestamp', 5);
+      if (res.overlap >= 15 && res.correlation > 0.5) {
+        alignNotes.push(
+          `${track.name}: ${res.offsetSec >= 0 ? '+' : ''}${res.offsetSec}s (r=${res.correlation.toFixed(
+            3
+          )})`
+        );
+        return { ...track, offsetSec: res.offsetSec };
+      }
+      return track;
+    });
+
+    setActivities(alignedTracks);
+    setRefId(alignedTracks[0]?.id ?? '');
     setAlignMode('timestamp');
     setZoomRange(null);
     setActiveTab('analyze');
     setStatusMsg(
-      `Loaded live BLE dual-recording (${recorded.length} sensors, ${formatDuration(
-        recorded[0]?.durationSec ?? 0
-      )}). Zero clock offset — ready for full analysis.`
+      `Loaded live BLE recording (${alignedTracks.length} sensors, ${formatDuration(
+        alignedTracks[0]?.durationSec ?? 0
+      )})${alignNotes.length > 0 ? ` · Auto-aligned: ${alignNotes.join(', ')}` : ''}.`
     );
   };
 
