@@ -469,9 +469,10 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
             {bleError.toLowerCase().includes('globally disabled') && (
               <ol className="ble-help-list">
                 <li>
-                  <strong>Brave browser</strong> blocks Web Bluetooth by default. Open{' '}
-                  <span className="code-chip">brave://flags/#enable-web-bluetooth</span>, set it to{' '}
-                  <strong>Enabled</strong>, and relaunch Brave.
+                  <strong>Brave</strong> blocks Web Bluetooth on Windows by default. Search for{' '}
+                  <span className="code-chip">Web Bluetooth API</span> in{' '}
+                  <span className="code-chip">brave://flags</span> (not the Linux-only flag) — or
+                  open this site in <strong>Edge</strong> or <strong>Chrome</strong>.
                 </li>
                 <li>
                   Or open this page in <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>{' '}
