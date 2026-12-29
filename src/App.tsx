@@ -400,7 +400,10 @@ export function App() {
       )}
 
       {activeTab === 'live' ? (
-        <LiveTestPanel onFinishRecording={handleFinishLiveRecording} />
+        <LiveTestPanel
+          onFinishRecording={handleFinishLiveRecording}
+          onSwitchToFiles={() => setActiveTab('analyze')}
+        />
       ) : activities.length === 0 ? (
         <main className="empty-state">
           <div

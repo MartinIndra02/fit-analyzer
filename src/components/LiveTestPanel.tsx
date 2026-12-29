@@ -12,6 +12,7 @@ import { formatDuration } from '../analysis/engine';
 
 interface LiveTestPanelProps {
   onFinishRecording: (activities: ActivityFile[]) => void;
+  onSwitchToFiles: () => void;
 }
 
 interface RecordedBuffer {
@@ -71,8 +72,13 @@ const TEST_PRESETS: TestPreset[] = [
 
 const STALE_MS = 2500;
 
-export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
+export function LiveTestPanel({ onFinishRecording, onSwitchToFiles }: LiveTestPanelProps) {
   const [stage, setStage] = useState<'pairing' | 'test'>('pairing');
+  const [browserNote, setBrowserNote] = useState<{
+    kind: 'unsupported' | 'brave' | 'ios' | 'linux';
+    title: string;
+    detail: string;
+  } | null>(null);
 
   // Explicit pairing slots
   const [primarySensor, setPrimarySensor] = useState<ConnectedBleSensor | null>(null);
@@ -117,6 +123,66 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
     (s): s is ConnectedBleSensor => s !== null
   );
   const ergSensor = pairedPowerSensors.find((s) => s.supportsErg && s.connected) ?? null;
+
+  // Detect browser / platform Web Bluetooth quirks proactively
+  useEffect(() => {
+    let cancelled = false;
+    const ua = navigator.userAgent || '';
+    const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isFirefox = /Firefox\//.test(ua);
+    const isSafari = /Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua);
+    const isLinux = /Linux/.test(ua) && !/Android/.test(ua);
+
+    if (isIos) {
+      setBrowserNote({
+        kind: 'ios',
+        title: 'Web Bluetooth is not supported on iOS Safari/Chrome',
+        detail:
+          'Apple restricts Web Bluetooth in iOS browsers. Use Chrome or Edge on desktop/Android (or Bluefy on iOS) for live pairing — or analyze .fit/.tcx/.gpx files in the Files tab.',
+      });
+      return;
+    }
+
+    if (!supported) {
+      const name = isFirefox ? 'Firefox' : isSafari ? 'Safari' : 'This browser';
+      setBrowserNote({
+        kind: 'unsupported',
+        title: `${name} does not support Web Bluetooth`,
+        detail:
+          'Open this page in Google Chrome or Microsoft Edge for live BLE sensor pairing. The Files tab (.fit / .tcx / .gpx analyzer) works in every browser.',
+      });
+      return;
+    }
+
+    // Check Brave (exposes navigator.bluetooth but blocks it globally by default)
+    const navBrave = (navigator as Navigator & { brave?: { isBrave?: () => Promise<boolean> } }).brave;
+    if (navBrave?.isBrave) {
+      navBrave
+        .isBrave()
+        .then((isBrave) => {
+          if (!cancelled && isBrave) {
+            setBrowserNote({
+              kind: 'brave',
+              title: 'Brave disables Web Bluetooth by default',
+              detail:
+                'Pairing will fail with "globally disabled" unless you enable "Web Bluetooth API" in brave://flags — or open this page in Chrome or Edge.',
+            });
+          }
+        })
+        .catch(() => {});
+    } else if (isLinux) {
+      setBrowserNote({
+        kind: 'linux',
+        title: 'Linux detected',
+        detail:
+          'If pairing fails on Linux, enable chrome://flags/#enable-web-bluetooth and restart your browser.',
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [supported]);
 
   // Disconnect on unmount
   useEffect(() => {
@@ -668,10 +734,24 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
             )}
           </div>
 
-          {!supported && (
-            <div className="banner banner-error" style={{ margin: 0 }}>
-              Web Bluetooth is not supported in this browser. Open this site in{' '}
-              <strong>Chrome</strong> or <strong>Edge</strong> over HTTPS.
+          {browserNote && (
+            <div
+              className={`banner ${
+                browserNote.kind === 'unsupported' || browserNote.kind === 'ios'
+                  ? 'banner-error'
+                  : 'banner-warn'
+              }`}
+              style={{ margin: 0 }}
+            >
+              <div>
+                <strong>{browserNote.title}</strong>
+                <div style={{ marginTop: 3 }}>{browserNote.detail}</div>
+              </div>
+              {(browserNote.kind === 'unsupported' || browserNote.kind === 'ios') && (
+                <button className="btn btn-sm" onClick={onSwitchToFiles}>
+                  Go to File Analyzer
+                </button>
+              )}
             </div>
           )}
 
@@ -743,6 +823,30 @@ export function LiveTestPanel({ onFinishRecording }: LiveTestPanelProps) {
               Continue to Live Test →
             </button>
           </div>
+
+          <details className="ble-troubleshoot">
+            <summary>Browser support &amp; pairing tips</summary>
+            <ul>
+              <li>
+                <strong>Supported browsers:</strong> Chrome and Edge on Windows, macOS, Android, and
+                Chromebook. Safari, Firefox, and iOS browsers do not support Web Bluetooth; Brave
+                disables it by default.
+              </li>
+              <li>
+                <strong>Sensor not showing up?</strong> Spin the cranks 2–3 times to wake power
+                meters, and disconnect them from Zwift, MyWhoosh, or phone apps first (many BLE
+                sensors only allow 1–2 simultaneous connections).
+              </li>
+              <li>
+                <strong>No Bluetooth on this device?</strong> Record on your bike computer + trainer
+                app and drop both <code>.fit</code> files into the{' '}
+                <button type="button" className="link-btn" onClick={onSwitchToFiles}>
+                  Files tab
+                </button>{' '}
+                instead.
+              </li>
+            </ul>
+          </details>
         </div>
       </div>
     );
